@@ -212,6 +212,32 @@ def nws_station_from_url(url: str) -> str:
     return station
 
 
+def awc_metar_from_url(url: str) -> dict[str, str]:
+    """Read the station and query window from a Polymarket AWC source URL."""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme != "https" or parsed.hostname != "aviationweather.gov":
+        return {}
+    if parsed.path.rstrip("/") != "/api/data/metar":
+        return {}
+    query = urllib.parse.parse_qs(parsed.query)
+    stations = query.get("ids") or []
+    dates = query.get("date") or []
+    hours = query.get("hours") or []
+    if len(stations) != 1 or len(dates) != 1 or len(hours) != 1:
+        return {}
+    station = stations[0].strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]{3}", station):
+        return {}
+    try:
+        anchor = datetime.fromisoformat(dates[0].replace("Z", "+00:00"))
+        span = int(hours[0])
+    except ValueError:
+        return {}
+    if anchor.tzinfo is None or not 1 <= span <= 48:
+        return {}
+    return {"station_id": station, "date": dates[0], "hours": str(span)}
+
+
 def wu_history_from_url(url: str) -> dict[str, str]:
     match = re.search(
         r"wunderground\.com/history/daily/([a-z]{2})/([^/?#]+)/([A-Za-z0-9]{3,5})",
@@ -240,7 +266,7 @@ def extract_resolution_url(*texts: str) -> str:
     blob = " ".join(str(item or "") for item in texts)
     for match in re.finditer(r"https?://[^\s)\]>\"']+", blob, re.I):
         url = match.group(0).rstrip(".,;\"'")
-        if nws_station_from_url(url) or wu_history_from_url(url) or hko_from_url(url):
+        if nws_station_from_url(url) or awc_metar_from_url(url) or wu_history_from_url(url) or hko_from_url(url):
             return url
     return ""
 
@@ -248,6 +274,7 @@ def extract_resolution_url(*texts: str) -> str:
 def station_from_resolution_url(url: str) -> str:
     return (
         nws_station_from_url(url)
+        or awc_metar_from_url(url).get("station_id")
         or wu_history_from_url(url).get("station_id")
         or hko_from_url(url).get("station_id")
         or ""

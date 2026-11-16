@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from weather_runtime.dynamic_exit import DynamicExitManager
+from weather_runtime.orders import fetch_open_orders, fetch_order_book, fetch_positions, order_session
 
 
 def _config() -> dict:
@@ -35,9 +37,16 @@ class DynamicExitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self.temp.name)
+        self.client = object()
+        self.session_patch = patch(
+            "weather_runtime.dynamic_exit.order_session",
+            side_effect=lambda config: nullcontext(self.client),
+        )
+        self.session_patch.start()
         self.manager = DynamicExitManager(data_dir=self.data_dir, config=_config())
 
     def tearDown(self) -> None:
+        self.session_patch.stop()
         self.temp.cleanup()
 
     def test_throttles_dynamic_exit_runs(self) -> None:
@@ -58,6 +67,20 @@ class DynamicExitTests(unittest.TestCase):
         self.assertEqual(second, [])
         self.assertEqual(positions.call_count, 1)
         self.assertNotEqual(manager.snapshot()["next_run_at"], "")
+
+    def test_order_session_reuses_one_authenticated_client(self) -> None:
+        client = Mock()
+        client.list_positions.return_value.iter_items.return_value = []
+        client.list_open_orders.return_value.iter_items.return_value = []
+        client.get_order_book.return_value = {"tick_size": "0.001", "min_order_size": "5"}
+        with patch("weather_runtime.orders._secure_client", return_value=client) as create:
+            with order_session(_config()) as session:
+                fetch_positions(config=_config(), client=session)
+                fetch_open_orders(_config(), client=session)
+                fetch_order_book(token_id="weather-token", config=_config(), client=session)
+                client.close.assert_not_called()
+        create.assert_called_once()
+        client.close.assert_called_once()
 
     def test_places_999_sell_and_reserves_all_open_sells(self) -> None:
         existing = {
@@ -97,6 +120,7 @@ class DynamicExitTests(unittest.TestCase):
         self.assertEqual(sell.call_count, 1)
         self.assertEqual(sell.call_args.kwargs["price"], 0.999)
         self.assertEqual(sell.call_args.kwargs["size"], 8.0)
+        self.assertIs(sell.call_args.kwargs["client"], self.client)
 
     def test_01_tick_book_is_skipped(self) -> None:
         book = {"tick_size": "0.01", "min_order_size": "5"}
@@ -145,7 +169,7 @@ class DynamicExitTests(unittest.TestCase):
         ) as cancel:
             self.manager.run_once()
 
-        cancel.assert_called_once_with(order_id="old-sell", config=self.manager.config)
+        cancel.assert_called_once_with(order_id="old-sell", config=self.manager.config, client=self.client)
         record = self.manager.state["orders"]["old-sell"]
         self.assertEqual(record["status"], "CANCELLED")
         self.assertTrue(record["closed_logged"])
@@ -170,6 +194,25 @@ class DynamicExitTests(unittest.TestCase):
         self.assertEqual(submitted, [])
         book.assert_not_called()
         sell.assert_not_called()
+
+    def test_skips_redeemable_weather_positions(self) -> None:
+        position = _position()
+        position["redeemable"] = True
+
+        with patch(
+            "weather_runtime.dynamic_exit.fetch_positions", return_value=[position]
+        ), patch(
+            "weather_runtime.dynamic_exit.fetch_open_orders", return_value=[]
+        ), patch(
+            "weather_runtime.dynamic_exit.fetch_order_book"
+        ) as book, patch(
+            "weather_runtime.dynamic_exit.submit_gtc_sell"
+        ) as sell:
+            self.manager.run_once()
+
+        book.assert_not_called()
+        sell.assert_not_called()
+        self.assertEqual(self.manager.snapshot()["last_cycle"]["redeemable_skipped"], 1)
 
     def test_adopts_existing_exchange_sells_after_restart(self) -> None:
         existing = {

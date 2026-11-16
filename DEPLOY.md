@@ -165,6 +165,7 @@ DIURNAL_NO_ORDERS=true
 DIURNAL_ORDER_USDC=5
 DIURNAL_MIN_PRICE=0.90
 DIURNAL_FORECAST_GATE=true
+GLOBAL_FORECAST_GATE=true
 FORECAST_CACHE_TTL_S=3600
 
 SWEEP_TAIL_ENABLED=true
@@ -186,6 +187,7 @@ SWEEP_TAIL_MIN_LEGS=3
 | `DIURNAL_YES_ORDERS` | 日趋势买当前挡 YES；未设置时沿用 `DIURNAL_ORDERS` |
 | `DIURNAL_NO_ORDERS` | 日趋势买其他挡 NO |
 | `DIURNAL_FORECAST_GATE` | 事件日与前一日全天天气类型必须一致，且预报温度必须覆盖当前运行值；最低温向下取整，最高温向上取整 |
+| `GLOBAL_FORECAST_GATE` | 所有策略新建买单统一执行预报校验；默认 `true`，记录结果至 `forecast_gate.jsonl`。若观测已最终确认、NO 档已被实测极值不可逆排除，或扫尾盘形成 99/1 盘口共识且观测与领先档一致，则保留预报记录但放行。其他预报缺失会阻止买入；减仓卖单不受影响。 |
 | `SWEEP_TAIL_ENABLED` | 扫尾盘发现与记录 |
 | `SWEEP_TAIL_ORDERS` | 扫尾盘真实下单独立开关；`false` 表示 dry-run |
 

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import replace
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Any, Iterable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,8 +18,10 @@ class RuleError(ValueError):
 
 
 ROUNDING_WHOLE = "whole_degree_as_published"
+ROUNDING_HALF_TOWARD_POSITIVE = "whole_degree_half_toward_positive"
 ROUNDING_NONE = "none"
 _ROUNDING_ALIASES = {
+    ROUNDING_HALF_TOWARD_POSITIVE: ROUNDING_HALF_TOWARD_POSITIVE,
     "whole_degree_as_published": ROUNDING_WHOLE,
     "whole_degree": ROUNDING_WHOLE,
     "whole": ROUNDING_WHOLE,
@@ -89,6 +91,8 @@ def apply_rounding(value: Any, rounding: str = ROUNDING_WHOLE) -> Optional[float
     mode = normalize_rounding(rounding)
     if mode == ROUNDING_NONE:
         return float(number)
+    if mode == ROUNDING_HALF_TOWARD_POSITIVE:
+        return float(int((Decimal(str(number)) + Decimal("0.5")).to_integral_value(rounding=ROUND_FLOOR)))
     quantized = Decimal(str(number)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return float(int(quantized))
 

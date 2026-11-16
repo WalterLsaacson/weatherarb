@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import gzip
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
@@ -31,6 +33,37 @@ class SourceError(RuntimeError):
     pass
 
 
+# Gamma only serves /events and /markets pages with limit > 50 to clients that
+# advertise gzip; otherwise it answers HTTP 406 gzip_required. Every request
+# therefore advertises gzip and responses are decoded explicitly, because
+# urllib transport does not decompress on its own.
+_ACCEPT_ENCODING = "gzip"
+
+
+def _response_encoding(response: Any) -> str:
+    try:
+        return str(response.headers.get("Content-Encoding") or "")
+    except AttributeError:
+        return ""
+
+
+def _decode_body(payload: bytes, content_encoding: str = "") -> str:
+    """Decode a response body, unwrapping gzip/deflate when present."""
+
+    encoding = str(content_encoding or "").strip().lower()
+    if payload[:2] == b"\x1f\x8b" or encoding in {"gzip", "x-gzip"}:
+        try:
+            payload = gzip.decompress(payload)
+        except OSError as exc:
+            raise SourceError("gzip decode failed: {}".format(exc)) from exc
+    elif encoding == "deflate":
+        try:
+            payload = zlib.decompress(payload)
+        except zlib.error as exc:
+            raise SourceError("deflate decode failed: {}".format(exc)) from exc
+    return payload.decode("utf-8")
+
+
 # Weather Underground's public web client key. Override with WEATHER_COM_API_KEY.
 _WU_WEB_API_KEY = "e1f10a1e78da46f5b10a1e78da96f525"
 _SYNOPTIC_TOKEN_JS = "https://www.weather.gov/source/wrh/apiKey.js"
@@ -43,6 +76,8 @@ _SYNOPTIC_VARS = "air_temp,sea_level_pressure,metar"
 _SYNOPTIC_TIMESERIES_URL = "https://api.synopticdata.com/v2/stations/timeseries"
 _AWC_METAR_URL = "https://aviationweather.gov/api/data/metar"
 _AWC_HOURS = 48
+_AWC_T_RE = re.compile(r"\bT([01])(\d{3})[01]\d{3}\b")
+_AWC_BODY_TEMP_RE = re.compile(r"(M?\d{2})/(?:M?\d{2}|/)?")
 # Keep per-station waits short so a slow Synoptic host cannot serialize the scan.
 _WEATHER_HTTP_TIMEOUT_S = 10.0
 _WEATHER_HTTP_RETRIES = 2
@@ -305,7 +340,7 @@ class JsonHttp:
 
     def _read(self, request: urllib.request.Request) -> str:
         with self._opener().open(request, timeout=self.timeout) as response:
-            return response.read().decode("utf-8")
+            return _decode_body(response.read(), _response_encoding(response))
 
     def _fallback_proxy(self) -> str:
         if self.proxy:
@@ -362,7 +397,7 @@ class JsonHttp:
                 urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
             )
             with opener.open(request, timeout=self.timeout) as response:
-                return response.read().decode("utf-8")
+                return _decode_body(response.read(), _response_encoding(response))
         if scheme not in {"socks5", "socks5h"}:
             raise SourceError("unsupported fallback proxy scheme {}".format(scheme or "empty"))
         proxy_host = parsed_proxy.hostname or ""
@@ -409,13 +444,14 @@ class JsonHttp:
                 response_headers,
                 io.BytesIO(payload),
             )
-        return payload.decode("utf-8")
+        return _decode_body(payload, response_headers.get("Content-Encoding") or "")
 
     def _read_via_curl(self, request: urllib.request.Request, proxy_url: str) -> str:
         """curl's HTTP client. urllib's CONNECT to this proxy is reset; curl is not."""
 
         header_lines = []
         for key, value in request.header_items():
+            # curl owns gzip negotiation and decoding (curl --compressed).
             if key.lower() in {"host", "content-length", "accept-encoding", "connection"}:
                 continue
             safe = str(value).replace("\r", " ").replace("\n", " ").replace('"', "")
@@ -426,6 +462,7 @@ class JsonHttp:
             "silent",
             "show-error",
             "http1.1",
+            "compressed",
             "max-time {}".format(max(1, int(self.timeout) - 1)),
             'proxy = "{}"'.format(proxy),
             'url = "{}"'.format(url),
@@ -543,6 +580,7 @@ class JsonHttp:
         request_headers = {
             "User-Agent": "polymarket-weather-arb/0.1 (+read-only-dry-run)",
             "Accept": "application/geo+json, application/json",
+            "Accept-Encoding": _ACCEPT_ENCODING,
         }
         if headers:
             request_headers.update(headers)
@@ -589,6 +627,7 @@ class JsonHttp:
         request_headers = {
             "User-Agent": "polymarket-weather-arb/0.1 (+read-only-dry-run)",
             "Accept": "text/plain, text/javascript, application/javascript, */*",
+            "Accept-Encoding": _ACCEPT_ENCODING,
         }
         if headers:
             request_headers.update(headers)
@@ -633,6 +672,7 @@ class JsonHttp:
             "User-Agent": "polymarket-weather-arb/0.1 (+read-only-dry-run)",
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "Accept-Encoding": _ACCEPT_ENCODING,
         }
         if headers:
             request_headers.update(headers)
@@ -819,7 +859,7 @@ class WeatherSourceAdapter:
             return self.http_cache_ttl_s
         return min(self.http_cache_ttl_s, _WU_POST_CLOSE_CACHE_S)
 
-    def _request_parts(self, rule: WeatherRule) -> tuple[str, dict[str, Any], Optional[dict[str, str]]]:
+    def _request_parts(self, rule: WeatherRule, *, now: Optional[datetime] = None) -> tuple[str, dict[str, Any], Optional[dict[str, str]]]:
         source = rule.source
         url = str(source.get("url") or "").strip()
         if not url:
@@ -831,7 +871,16 @@ class WeatherSourceAdapter:
                 "apiKey",
                 os.environ.get("WEATHER_COM_API_KEY") or os.environ.get("WU_API_KEY") or _WU_WEB_API_KEY,
             )
-        if "aviationweather.gov" in url or "synopticdata.com" in url:
+        if str(source.get("provider") or "").lower() == "awc":
+            # Gamma's resolution URL has an anchor in the future while the
+            # observation day is open. AWC returns HTTP 204 for future dates.
+            params["format"] = "json"
+            anchor = parse_time(params.get("date"), default_tz=timezone.utc)
+            current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            request_end = current.replace(minute=(current.minute // 5) * 5, second=0, microsecond=0) - timedelta(minutes=5)
+            if anchor is not None and request_end < anchor:
+                params["date"] = request_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        elif "aviationweather.gov" in url or "synopticdata.com" in url:
             url = _SYNOPTIC_TIMESERIES_URL
         if "synopticdata.com" in url:
             params.setdefault("token", self._wrh_page_token())
@@ -857,7 +906,7 @@ class WeatherSourceAdapter:
         if isinstance(source.get("static"), dict):
             payload = self._normalize_payload(rule, source["static"])
             return payload, str(source.get("url") or source.get("resolution_source") or "static://weather")
-        url, params, headers = self._request_parts(rule)
+        url, params, headers = self._request_parts(rule, now=now)
         cache_key = self._cache_key(url, params)
         current_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         cache_ttl_s = self._cache_ttl_s(rule, current_utc)
@@ -974,7 +1023,7 @@ class WeatherSourceAdapter:
         if isinstance(rule.source.get("static"), dict):
             return True
         try:
-            url, params, _headers = self._request_parts(rule)
+            url, params, _headers = self._request_parts(rule, now=now)
         except Exception:
             return False
         cache_key = self._cache_key(url, params)
@@ -993,7 +1042,7 @@ class WeatherSourceAdapter:
         if isinstance(rule.source.get("static"), dict):
             return True
         try:
-            url, params, _headers = self._request_parts(rule)
+            url, params, _headers = self._request_parts(rule, now=now)
         except Exception:
             return False
         cache_key = self._cache_key(url, params)
@@ -1323,6 +1372,8 @@ class WeatherSourceAdapter:
         url = str(source.get("url") or source.get("resolution_source") or "")
         if provider == "hko" or "data.weather.gov.hk" in url or "weather.gov.hk" in url:
             return self._hko_observations(payload)
+        if provider == "awc":
+            return self._awc_resolution_observations(payload, str(source.get("station_id") or ""))
         if isinstance(payload, dict) and (
             isinstance(payload.get("STATION"), list) or isinstance(payload.get("station"), list)
         ):
@@ -1332,6 +1383,72 @@ class WeatherSourceAdapter:
         if provider == "noaa" or "synopticdata.com" in url:
             return self._synoptic_observations(payload)
         return payload
+
+    @staticmethod
+    def _awc_report_time(raw: str, observed: datetime) -> Optional[datetime]:
+        header = raw.upper().split(" RMK ", 1)[0]
+        match = re.search(r"\b(\d{2})(\d{2})(\d{2})Z\b", header)
+        if not match:
+            return None
+        day, hour, minute = (int(part) for part in match.groups())
+        if hour > 23 or minute > 59:
+            return None
+        current_month = observed.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        previous_month = (current_month - timedelta(days=1)).replace(day=1)
+        next_month = (current_month + timedelta(days=32)).replace(day=1)
+        candidates = []
+        for month in (previous_month, current_month, next_month):
+            try:
+                candidates.append(month.replace(day=day, hour=hour, minute=minute))
+            except ValueError:
+                continue
+        if not candidates:
+            return None
+        nearest = min(candidates, key=lambda stamp: abs(stamp - observed))
+        return nearest if abs(nearest - observed) <= timedelta(hours=36) else None
+
+    @staticmethod
+    def _awc_raw_temp(raw: str) -> Optional[float]:
+        match = _AWC_T_RE.search(raw.upper())
+        if match:
+            magnitude = int(match.group(2)) / 10.0
+            return -magnitude if match.group(1) == "1" else magnitude
+        body = re.split(r"\bRMK\b", raw.upper(), maxsplit=1)[0]
+        for token in body.split():
+            match = _AWC_BODY_TEMP_RE.fullmatch(token)
+            if match:
+                text = match.group(1)
+                return float(-int(text[1:]) if text.startswith("M") else int(text))
+        return None
+
+    def _awc_resolution_observations(self, payload: Any, station_id: str) -> Any:
+        if not isinstance(payload, list):
+            return payload
+        station_id = station_id.strip().upper()
+        latest: dict[datetime, tuple[str, dict[str, Any]]] = {}
+        for row in payload:
+            if not isinstance(row, dict) or str(row.get("icaoId") or "").upper() != station_id:
+                continue
+            raw = str(row.get("rawOb") or "").strip()
+            if not raw or raw.upper().startswith("SPECI"):
+                continue
+            observed = parse_time(row.get("obsTime"), default_tz=timezone.utc)
+            stamp = self._awc_report_time(raw, observed) if observed is not None else None
+            if stamp is None:
+                continue
+            receipt = str(row.get("receiptTime") or "")
+            if stamp not in latest or receipt > latest[stamp][0]:
+                latest[stamp] = (receipt, row)
+        observations = []
+        for stamp, (_, row) in sorted(latest.items()):
+            raw = str(row.get("rawOb") or "").strip()
+            temp = self._awc_raw_temp(raw)
+            if temp is not None:
+                observations.append({"timestamp": stamp.isoformat(), "temp": temp, "station_id": station_id, "metar": raw})
+        return {
+            "observations": observations,
+            "awc_routine_timestamps": [stamp.isoformat() for stamp in sorted(latest)],
+        }
 
     def _awc_observations(self, payload: Any) -> Any:
         if isinstance(payload, dict) and isinstance(payload.get("observations"), list):
@@ -1575,6 +1692,9 @@ class WeatherSourceAdapter:
         end = self._parse(rule, rule.observation_end)
         if end is None:
             return []
+        if str(source.get("provider") or "").lower() == "awc" and isinstance(payload, dict):
+            stamps = [parse_time(value, default_tz=timezone.utc) for value in payload.get("awc_routine_timestamps", [])]
+            return [(stamp, 0.0) for stamp in stamps if stamp is not None and stamp > end]
         rows = self._payload_rows(payload)
         result: list[tuple[datetime, float]] = []
         for row in rows:

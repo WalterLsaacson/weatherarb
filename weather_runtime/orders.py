@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal, ROUND_DOWN
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
 class LiveOrderError(RuntimeError):
@@ -230,6 +231,7 @@ def submit_gtc_sell(
     price: float,
     size: float,
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> Any:
     return _submit_order(
         token_id=token_id,
@@ -238,6 +240,7 @@ def submit_gtc_sell(
         side="SELL",
         order_type="GTC",
         config=config,
+        client=client,
     )
 
 
@@ -245,35 +248,42 @@ def fetch_positions(
     *,
     status: str = "OPEN",
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Return simplified open positions from the account."""
 
     from .env import trading_config
 
     cfg = dict(config or trading_config())
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         paginator = client.list_positions(status=str(status or "OPEN"), page_size=100)
         return [jsonable(position) for position in paginator.iter_items()]
     except Exception as exc:
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
 
 
-def fetch_open_orders(config: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+def fetch_open_orders(config: Optional[dict[str, Any]] = None, *, client: Optional[Any] = None) -> list[dict[str, Any]]:
     """Return simplified open CLOB orders from the account."""
 
     from .env import trading_config
 
     cfg = dict(config or trading_config())
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         return [jsonable(order) for order in client.list_open_orders().iter_items()]
     except Exception as exc:
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
 
 
 def fetch_order(
@@ -299,13 +309,16 @@ def fetch_account_trades(
     *,
     token_id: Optional[str] = None,
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Return simplified account trades, optionally filtered by CLOB token."""
 
     from .env import trading_config
 
     cfg = dict(config or trading_config())
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         paginator = client.list_account_trades(
             token_id=str(token_id) if token_id else None,
@@ -314,26 +327,31 @@ def fetch_account_trades(
     except Exception as exc:
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
 
 
 def fetch_order_book(
     *,
     token_id: str,
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Return one simplified CLOB order book."""
 
     from .env import trading_config
 
     cfg = dict(config or trading_config())
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         return jsonable(client.get_order_book(token_id=str(token_id)))
     except Exception as exc:
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
 
 
 def _submit_fak(
@@ -358,19 +376,23 @@ def cancel_order(
     *,
     order_id: str,
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> Any:
     from .env import trading_config
 
     cfg = dict(config or trading_config())
     if not cfg.get("live_orders"):
         raise LiveOrderError("LIVE_ORDERS is not true")
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         response = client.cancel_order(order_id=str(order_id))
     except Exception as exc:  # noqa: BLE001
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
     payload = jsonable(response)
     if isinstance(payload, dict) and payload.get("ok") is False:
         raise LiveOrderError(str(payload.get("error") or payload.get("error_msg") or "cancel_rejected"))
@@ -402,6 +424,16 @@ def _secure_client(cfg: dict[str, Any]) -> Any:
     )
 
 
+@contextmanager
+def order_session(config: dict[str, Any]) -> Iterator[Any]:
+    """Reuse one authenticated client across an exit reconciliation cycle."""
+    client = _secure_client(config)
+    try:
+        yield client
+    finally:
+        client.close()
+
+
 def _submit_order(
     *,
     token_id: str,
@@ -410,13 +442,16 @@ def _submit_order(
     side: str,
     order_type: str,
     config: Optional[dict[str, Any]] = None,
+    client: Optional[Any] = None,
 ) -> Any:
     from .env import trading_config
 
     cfg = dict(config or trading_config())
     if not cfg.get("live_orders") and not cfg.get("diurnal_live_submit"):
         raise LiveOrderError("LIVE_ORDERS is not true")
-    client = _secure_client(cfg)
+    owned = client is None
+    if owned:
+        client = _secure_client(cfg)
     try:
         signed = client.create_limit_order(
             token_id=str(token_id),
@@ -429,7 +464,8 @@ def _submit_order(
     except Exception as exc:  # noqa: BLE001
         raise LiveOrderError(str(exc)) from exc
     finally:
-        client.close()
+        if owned:
+            client.close()
     payload = jsonable(response)
     if isinstance(payload, dict) and payload.get("ok") is False:
         raise LiveOrderError(str(payload.get("error") or payload.get("error_msg") or "order_rejected"))

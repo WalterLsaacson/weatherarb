@@ -30,6 +30,7 @@ from .markets import (
 from .discovery import discover_rules
 from .models import WeatherMarket, as_float, parse_time
 from .diurnal import DIURNAL_REASONS
+from .forecast_gate import assess_forecast_gate
 from .rules import (
     RuleError,
     bucket_for_outcome,
@@ -573,6 +574,8 @@ class RuntimeService:
         self.sync_enabled = bool(sync)
         self.horizon_hours = max(0.0, float(horizon_hours))
         self.catalog_ttl_s = 900.0
+        # Backoff after a failed Gamma sync. Short so the next scans keep trying.
+        self.catalog_retry_s = 30.0
         self.catalog_groups: list[dict[str, Any]] = []
         self._all_catalog_groups: list[dict[str, Any]] = []
         self._catalog_at = 0.0
@@ -805,6 +808,17 @@ class RuntimeService:
             return load_market_rows(str(snapshot))
         return []
 
+    def _disk_catalog_age_s(self) -> Optional[float]:
+        """Age of the on-disk weather catalog, or None when it has no stamp."""
+
+        payload = load_json(self._catalog_path(), default={})
+        if not isinstance(payload, dict):
+            return None
+        stamp = parse_time(str(payload.get("fetched_at") or ""))
+        if stamp is None:
+            return None
+        return (datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()
+
     def _ensure_catalog_from_disk(self) -> None:
         if not self._all_catalog_groups:
             self._all_catalog_groups = self._load_catalog_from_disk()
@@ -863,10 +877,18 @@ class RuntimeService:
             self._ensure_catalog_from_disk()
             disk_rows = self._disk_market_rows()
             # First process start: use the on-disk snapshot immediately so the
-            # board is not blocked on a Gamma timeout.
+            # board is not blocked on a Gamma timeout. The catalog timestamp,
+            # not the boot time, decides when it counts as stale again, so a
+            # snapshot left behind by a failed sync is retried on the next scan
+            # instead of being trusted for a full TTL.
             if self._catalog_at <= 0.0 and (disk_rows or self._all_catalog_groups):
                 rows = disk_rows
-                self._catalog_at = now
+                disk_age_s = self._disk_catalog_age_s()
+                self._catalog_at = (
+                    now - self.catalog_ttl_s
+                    if disk_age_s is None
+                    else now - max(0.0, disk_age_s)
+                )
             else:
                 try:
                     events = GammaClient(http=self.http).list_events(tag_slug="weather", max_pages=20)
@@ -881,7 +903,14 @@ class RuntimeService:
                     rows = self._disk_market_rows()
                     if not rows and not self._all_catalog_groups:
                         raise
-                    self._catalog_at = now
+                    # Retry the sync on the next scan instead of backing off for
+                    # a full TTL: stale rows mean stale markets and no trades.
+                    disk_age_s = self._disk_catalog_age_s()
+                    retry_after_s = max(
+                        self.catalog_retry_s,
+                        0.0 if disk_age_s is None else disk_age_s,
+                    )
+                    self._catalog_at = now - retry_after_s
         else:
             self._ensure_catalog_from_disk()
             if self._all_catalog_groups and not self._catalog_at:
@@ -1719,6 +1748,76 @@ class RuntimeService:
         status["open_limit_orders"] = len(self._open_limit_orders)
         return status
 
+    def _check_forecast_gate(
+        self,
+        row: dict[str, Any],
+        cfg: dict[str, Any],
+        *,
+        order_type: str,
+        price: Optional[float] = None,
+        size: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Check every new buy and retain a compact, deduplicated audit record."""
+
+        if not cfg.get("global_forecast_gate", True):
+            return {"allowed": True, "reason": "forecast_gate_disabled"}
+        rule = row.get("rule") if isinstance(row.get("rule"), dict) else {}
+        source = rule.get("source") if isinstance(rule.get("source"), dict) else {}
+        observation = row.get("observation") if isinstance(row.get("observation"), dict) else {}
+        station = str(source.get("station_id") or observation.get("station_id") or "")
+        event_day = str(rule.get("observation_start") or "")[:10]
+        now = datetime.now(timezone.utc)
+        try:
+            forecast = self.scanner.forecast_adapter.daily_forecast(
+                station_id=station,
+                local_date=event_day,
+                timezone_name=str(rule.get("timezone") or ""),
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001
+            forecast = {"status": "error", "error": str(exc), "fetched_at": now.isoformat()}
+        decision = assess_forecast_gate(row, forecast)
+        record = {
+            "checked_at": now.isoformat(),
+            "decision": "allow" if decision["allowed"] else "block",
+            "gate_reason": decision["reason"],
+            "order_type": order_type,
+            "event_group_id": row.get("event_group_id"),
+            "market_id": row.get("market_id"),
+            "target_outcome": row.get("target_outcome"),
+            "trade_side": row.get("trade_side"),
+            "order_side": str(row.get("order_side") or "BUY").upper(),
+            "strategy_reason": row.get("match_reason") or row.get("reason"),
+            "token_id": row.get("book_token_id") or row.get("winning_token_id"),
+            "station_id": station,
+            "event_date": event_day,
+            "price": price,
+            "size": size,
+            "source_status": observation.get("status"),
+            "source_timestamp": observation.get("source_timestamp"),
+            "source_evidence_hash": observation.get("evidence_hash"),
+            "gate": decision,
+        }
+        path = self.data_dir / "forecast_gate.jsonl"
+        append_jsonl_dedup(
+            path,
+            [record],
+            key_fn=lambda item: json.dumps(
+                [
+                    item.get("event_group_id"), item.get("market_id"),
+                    item.get("trade_side"), item.get("order_side"),
+                    item.get("strategy_reason"), item.get("decision"),
+                    item.get("gate_reason"), item.get("order_type"),
+                    (item.get("gate") or {}).get("observed"),
+                    (item.get("gate") or {}).get("predicted_rounded"),
+                ],
+                separators=(",", ":"),
+            ),
+            known_keys=self._jsonl_key_cache.get(str(path)),
+            key_cache=self._jsonl_key_cache,
+        )
+        return decision
+
     def _auto_take_opportunities(self, result: dict[str, Any]) -> list[dict[str, Any]]:
         from .env import trading_config
 
@@ -1911,13 +2010,6 @@ class RuntimeService:
                 )
                 continue
             try:
-                if remaining_usdc is not None:
-                    balance = max(0.0, float(remaining_usdc))
-                    budget = min(budget, balance)
-                    # Fee is added on top of notional. When the balance is the cap,
-                    # floor to a whole USDC and leave 2 so the order amount fits.
-                    if balance - budget < 2:
-                        budget = order_usdc_below_balance(budget)
                 px, size = quantize_limit_buy(
                     price,
                     budget,
@@ -1980,6 +2072,21 @@ class RuntimeService:
                     }
                 )
                 continue
+            gate = self._check_forecast_gate(
+                row, cfg, order_type="GTC", price=px, size=size
+            )
+            if not gate["allowed"]:
+                placed.append(
+                    {
+                        "ok": False,
+                        "error": "forecast_gate_blocked",
+                        "gate_reason": gate["reason"],
+                        "token_id": token_id,
+                        "event_group_id": row.get("event_group_id"),
+                        "target_outcome": row.get("target_outcome"),
+                    }
+                )
+                continue
             notional = round(px * size, 6)
             seen.add(token_id)
             stamp = utc_now().isoformat()
@@ -2006,7 +2113,48 @@ class RuntimeService:
             if live:
                 self._limit_attempted_tokens.update(keys)
                 try:
-                    exchange = submit_gtc_buy(token_id=token_id, price=px, size=size, config=cfg)
+                    try:
+                        exchange = submit_gtc_buy(token_id=token_id, price=px, size=size, config=cfg)
+                    except LiveOrderError as exc:
+                        # The exchange can change a token's tick after the book
+                        # snapshot was fetched. Its signing check refreshes the
+                        # tick and reports the authoritative value.
+                        if (
+                            abs(float(tick_size) - 0.001) > 1e-9
+                            or "breaks minimum tick size rule 0.01" not in str(exc)
+                        ):
+                            raise
+                        retry_px, retry_size = quantize_limit_buy(
+                            limit_price_for_tick(
+                                0.01, price=base_price, price_001=price_001
+                            ),
+                            budget,
+                            tick_size=0.01,
+                            min_order=min_order,
+                        )
+                        if (
+                            retry_px < min_price
+                            or retry_px > max_price + 1e-12
+                            or retry_px > px + 1e-12
+                            or retry_size + 1e-12 < min_order
+                        ):
+                            raise LiveOrderError("limit_tick_retry_outside_bounds") from exc
+                        retry_gate = self._check_forecast_gate(
+                            row, cfg, order_type="GTC", price=retry_px, size=retry_size
+                        )
+                        if not retry_gate["allowed"]:
+                            record["gate_reason"] = retry_gate["reason"]
+                            raise LiveOrderError("forecast_gate_blocked") from exc
+                        record["retry_from_price"] = px
+                        record["retry_tick_size"] = 0.01
+                        px, size = retry_px, retry_size
+                        notional = round(px * size, 6)
+                        record.update({
+                            "price": px,
+                            "size": size,
+                            "usdc": round(notional, 4),
+                        })
+                        exchange = submit_gtc_buy(token_id=token_id, price=px, size=size, config=cfg)
                     record["exchange"] = exchange
                     record["status"] = "submitted"
                     order_id = _exchange_order_id(exchange)
@@ -2047,10 +2195,14 @@ class RuntimeService:
             placed.append(record)
         return placed
 
-    def _locked_limit_tokens(self, result: dict[str, Any]) -> set[str]:
+    def _locked_limit_tokens(self, result: dict[str, Any], cfg: dict[str, Any]) -> set[str]:
         tokens: set[str] = set()
         for row in result.get("rows") or []:
             token_id = _limit_lock_token(row)
+            if token_id and token_id in self._open_limit_orders:
+                gate = self._check_forecast_gate(row, cfg, order_type="GTC_RECHECK")
+                if not gate["allowed"]:
+                    continue
             if token_id:
                 tokens.add(token_id)
         return tokens
@@ -2066,7 +2218,7 @@ class RuntimeService:
             return []
         cfg = trading_config()
         live = bool(cfg.get("live_orders"))
-        locked = self._locked_limit_tokens(result)
+        locked = self._locked_limit_tokens(result, cfg)
         cancelled: list[dict[str, Any]] = []
         for token_id, info in list(self._open_limit_orders.items()):
             if token_id in locked:
@@ -2242,17 +2394,6 @@ class RuntimeService:
                 balance_usdc = float(fetch_collateral_usdc(cfg))
             except LiveOrderError as exc:
                 return {"ok": False, "error": "balance_fetch_failed", "detail": str(exc)}
-            order_budget = min(order_budget, max(0.0, balance_usdc))
-            if balance_usdc - order_budget < 2:
-                try:
-                    order_budget = order_usdc_below_balance(order_budget)
-                except LiveOrderError:
-                    return {
-                        "ok": False,
-                        "error": "insufficient_balance",
-                        "token_id": token_id,
-                        "balance_usdc": balance_usdc,
-                    }
         books = self.scanner.clob_client.fetch_books([token_id])
         row["status"] = "rule_matched"
         original_max_usdc = float(self.scanner.config.max_usdc)
@@ -2355,6 +2496,19 @@ class RuntimeService:
                 "min_order_size": min_order,
                 "price": price,
             }
+        if order_side == "BUY":
+            gate = self._check_forecast_gate(
+                row, cfg, order_type="FAK", price=price, size=size
+            )
+            if not gate["allowed"]:
+                return {
+                    "ok": False,
+                    "error": "forecast_gate_blocked",
+                    "gate_reason": gate["reason"],
+                    "gate": gate,
+                    "event_group_id": row.get("event_group_id"),
+                    "target_outcome": row.get("target_outcome"),
+                }
         record = {
             "client_order_id": str(uuid.uuid4()),
             "created_at": utc_now().isoformat(),

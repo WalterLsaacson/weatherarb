@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .markets import (
+    awc_metar_from_url,
     extract_resolution_url,
     group_weather_markets,
     hko_from_url,
@@ -178,6 +179,74 @@ def _noaa_template_reasons(first: WeatherMarket, group: list[WeatherMarket]) -> 
         "notes": "Auto-generated from Gamma NOAA timeseries template; dry-run only.",
     }
     return contract, reasons
+
+
+def _awc_template_reasons(first: WeatherMarket, group: list[WeatherMarket]) -> tuple[dict[str, Any], list[str]]:
+    reasons: list[str] = []
+    metric = infer_weather_metric(first.question, first.slug)
+    if metric not in {"daily_max", "daily_min"}:
+        reasons.append("weather_metric_missing_or_unsupported")
+    source_details = awc_metar_from_url(first.resolution_source)
+    station = source_details.get("station_id", "")
+    timezone_name = timezone_for_station(station)
+    if not timezone_name:
+        reasons.append("timezone_missing")
+    local_date = local_date_from_event(first.slug, first.question, first.end_date)
+    if not local_date:
+        reasons.append("observation_date_missing")
+    if any(market.resolution_source and market.resolution_source != first.resolution_source for market in group):
+        reasons.append("resolution_source_inconsistent")
+    description = str(first.raw.get("description") or "")
+    if not all(phrase in description.lower() for phrase in (
+        "routine (metar)", "hourly temperature remark", "ending in exactly half rounded up"
+    )):
+        reasons.append("awc_description_unsupported")
+    outcomes = [market.outcome for market in group]
+    unit = _unit_from_outcomes(outcomes, description)
+    if unit not in {"C", "F"}:
+        reasons.append("temperature_unit_missing")
+    buckets: list[dict[str, Any]] = []
+    bucket_error = ""
+    try:
+        parsed = buckets_from_outcomes(outcomes)
+        sibling_reason = validate_event_group_siblings(group, parsed)
+        if sibling_reason:
+            reasons.append(sibling_reason)
+        buckets = [bucket.to_dict() for bucket in parsed]
+    except RuleError as exc:
+        bucket_error = str(exc)
+        reasons.append("bucket_contract_invalid")
+    start = "{}T00:00:00".format(local_date) if local_date else ""
+    end = "{}T23:59:59".format(local_date) if local_date else ""
+    source = {
+        "provider": "AWC",
+        "station_id": station,
+        "url": "https://aviationweather.gov/api/data/metar",
+        "params": {
+            "ids": station,
+            "format": "json",
+            "date": source_details.get("date", ""),
+            "hours": int(source_details.get("hours", "30")),
+        },
+        "resolution_source": first.resolution_source,
+        "value_path": "temp",
+        "timestamp_path": "timestamp",
+        "value_unit": "C",
+        "finality_mode": "first_following_date_point",
+    }
+    return {
+        "metric": metric,
+        "unit": unit,
+        "timezone": timezone_name,
+        "station_id": station,
+        "observation_start": start,
+        "observation_end": end,
+        "rounding": "whole_degree_half_toward_positive",
+        "source": source,
+        "buckets": buckets,
+        "bucket_error": bucket_error,
+        "notes": "Auto-generated from Gamma AWC routine METAR resolution source.",
+    }, reasons
 
 
 def _wu_template_reasons(first: WeatherMarket, group: list[WeatherMarket]) -> tuple[dict[str, Any], list[str]]:
@@ -407,7 +476,11 @@ def discover_rules(markets: Iterable[WeatherMarket]) -> dict[str, Any]:
         source_url = first.resolution_source or extract_resolution_url(
             str(first.raw.get("description") or "")
         )
-        if nws_station_from_url(source_url):
+        if awc_metar_from_url(source_url):
+            if not first.resolution_source:
+                first.resolution_source = source_url
+            contract, reasons = _awc_template_reasons(first, group)
+        elif nws_station_from_url(source_url):
             if not first.resolution_source:
                 first.resolution_source = source_url
             contract, reasons = _noaa_template_reasons(first, group)

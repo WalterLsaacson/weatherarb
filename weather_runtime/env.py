@@ -67,6 +67,7 @@ def trading_config() -> dict[str, Any]:
         "diurnal_order_usdc": float(as_float(os.environ.get("DIURNAL_ORDER_USDC"), 5.0) or 5.0),
         "diurnal_min_price": float(as_float(os.environ.get("DIURNAL_MIN_PRICE"), 0.90) or 0.90),
         "diurnal_forecast_gate": bool(as_bool(os.environ.get("DIURNAL_FORECAST_GATE"), False)),
+        "global_forecast_gate": bool(as_bool(os.environ.get("GLOBAL_FORECAST_GATE"), True)),
         "forecast_cache_ttl_s": float(
             as_float(os.environ.get("FORECAST_CACHE_TTL_S"), 3600.0) or 3600.0
         ),
@@ -123,6 +124,7 @@ def public_trading_status() -> dict[str, Any]:
         "diurnal_order_usdc": cfg["diurnal_order_usdc"],
         "diurnal_min_price": cfg["diurnal_min_price"],
         "diurnal_forecast_gate": cfg["diurnal_forecast_gate"],
+        "global_forecast_gate": cfg["global_forecast_gate"],
         "forecast_cache_ttl_s": cfg["forecast_cache_ttl_s"],
         "sweep_tail_enabled": cfg["sweep_tail_enabled"],
         "sweep_tail_orders": cfg["sweep_tail_orders"],

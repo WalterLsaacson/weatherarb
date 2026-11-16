@@ -22,6 +22,7 @@ from .orders import (
     fetch_order_book,
     fetch_positions,
     jsonable,
+    order_session,
     submit_gtc_sell,
 )
 from .storage import append_jsonl, load_json, write_json_atomic
@@ -130,6 +131,7 @@ class DynamicExitManager:
             "exchange_sell_orders": exchange_orders,
             "last_run_at": self.last_run_at,
             "last_error": self.last_error,
+            "last_cycle": dict(self.state.get("last_cycle") or {}),
         }
 
     def _interval_s(self) -> float:
@@ -214,7 +216,7 @@ class DynamicExitManager:
             if str(order.get("side") or "").upper() == "SELL"
         ]
 
-    def _cancel_below_floor(self, open_orders: list[dict[str, Any]]) -> None:
+    def _cancel_below_floor(self, open_orders: list[dict[str, Any]], *, client: Any = None) -> None:
         open_by_id = {_order_id(order): order for order in open_orders if _order_id(order)}
         floor = _decimal(self.config.get("exit_price_001") or "0.999")
         for order_id, record in list((self.state.get("orders") or {}).items()):
@@ -224,7 +226,7 @@ class DynamicExitManager:
             if price <= 0 or price >= floor:
                 continue
             try:
-                cancel_order(order_id=order_id, config=self.config)
+                cancel_order(order_id=order_id, config=self.config, client=client)
             except LiveOrderError as exc:
                 record["last_cancel_error"] = str(exc)
                 self._log(
@@ -245,7 +247,7 @@ class DynamicExitManager:
             ]
             self._sync_exchange_orders(open_orders)
 
-    def _update_orders(self, open_orders: list[dict[str, Any]]) -> None:
+    def _update_orders(self, open_orders: list[dict[str, Any]], *, client: Any = None) -> None:
         open_by_id = {_order_id(order): order for order in open_orders if _order_id(order)}
         orders = self.state.setdefault("orders", {})
         for order_id, record in list(orders.items()):
@@ -261,6 +263,7 @@ class DynamicExitManager:
                     trades = fetch_account_trades(
                         token_id=str(record.get("token_id") or ""),
                         config=self.config,
+                        client=client,
                     )
                 except LiveOrderError as exc:
                     record["status"] = "PENDING_CLOSE"
@@ -369,6 +372,7 @@ class DynamicExitManager:
         size: Decimal,
         book: dict[str, Any],
         price: float,
+        client: Any = None,
     ) -> Optional[dict[str, Any]]:
         token_id = str(position.get("asset_id") or "")
         if not token_id:
@@ -381,6 +385,7 @@ class DynamicExitManager:
             price=price,
             size=float(sell_size),
             config=self.config,
+            client=client,
         )
         payload = jsonable(response)
         order_id = _order_id(payload)
@@ -433,54 +438,64 @@ class DynamicExitManager:
         submitted: list[dict[str, Any]] = []
         position_errors: list[str] = []
         try:
-            positions = fetch_positions(status="OPEN", config=self.config)
-            open_orders = fetch_open_orders(self.config)
-            weather_positions = [position for position in positions if _is_weather_position(position)]
-            self._adopt_open_orders(open_orders, weather_positions)
-            self._update_orders(open_orders)
-            self._cancel_below_floor(open_orders)
-            reserved = self._reserved_by_token(open_orders)
-            max_orders = max(1, int(_number(self.config.get("exit_max_orders_per_cycle")) or 10))
-            for position in weather_positions:
-                if len(submitted) >= max_orders:
-                    break
-                token_id = str(position.get("asset_id") or "")
-                if not token_id:
-                    continue
-                available = _decimal(position.get("current_size")) - reserved.get(token_id, Decimal("0"))
-                if available <= 0:
-                    continue
-                if self._is_unavailable(token_id):
-                    continue
-                try:
-                    book = fetch_order_book(token_id=token_id, config=self.config)
-                    self._clear_unavailable(token_id)
-                    price = self._exit_price(book)
-                    if price is None:
+            with order_session(self.config) as client:
+                positions = fetch_positions(status="OPEN", config=self.config, client=client)
+                open_orders = fetch_open_orders(self.config, client=client)
+                weather_positions = [position for position in positions if _is_weather_position(position)]
+                sellable_positions = [position for position in weather_positions if not position.get("redeemable")]
+                self._adopt_open_orders(open_orders, weather_positions)
+                self._update_orders(open_orders, client=client)
+                self._cancel_below_floor(open_orders, client=client)
+                reserved = self._reserved_by_token(open_orders)
+                max_orders = max(1, int(_number(self.config.get("exit_max_orders_per_cycle")) or 10))
+                for position in sellable_positions:
+                    if len(submitted) >= max_orders:
+                        break
+                    token_id = str(position.get("asset_id") or "")
+                    if not token_id:
                         continue
-                    min_size = self._min_size(book)
-                    if available < min_size:
+                    available = _decimal(position.get("current_size")) - reserved.get(token_id, Decimal("0"))
+                    if available <= 0:
                         continue
-                    record = self._submit_exit(
-                        position=position,
-                        size=available,
-                        book=book,
-                        price=price,
-                    )
-                    if record is not None:
-                        submitted.append(record)
-                except Exception as exc:  # noqa: BLE001
-                    position_errors.append("{}:{}".format(token_id, exc))
-                    if any(text in str(exc).lower() for text in _UNAVAILABLE_ORDER_ERRORS):
-                        self._mark_unavailable(token_id)
-                    self._log(
-                        "EXIT_POSITION_ERROR",
-                        {
-                            "token_id": token_id,
-                            "slug": str(position.get("slug") or ""),
-                            "error": str(exc),
-                        },
-                    )
+                    if self._is_unavailable(token_id):
+                        continue
+                    try:
+                        book = fetch_order_book(token_id=token_id, config=self.config, client=client)
+                        self._clear_unavailable(token_id)
+                        price = self._exit_price(book)
+                        if price is None:
+                            continue
+                        min_size = self._min_size(book)
+                        if available < min_size:
+                            continue
+                        record = self._submit_exit(
+                            position=position,
+                            size=available,
+                            book=book,
+                            price=price,
+                            client=client,
+                        )
+                        if record is not None:
+                            submitted.append(record)
+                    except Exception as exc:  # noqa: BLE001
+                        position_errors.append("{}:{}".format(token_id, exc))
+                        if any(text in str(exc).lower() for text in _UNAVAILABLE_ORDER_ERRORS):
+                            self._mark_unavailable(token_id)
+                        self._log(
+                            "EXIT_POSITION_ERROR",
+                            {
+                                "token_id": token_id,
+                                "slug": str(position.get("slug") or ""),
+                                "error": str(exc),
+                            },
+                        )
+                self.state["last_cycle"] = {
+                    "weather_positions": len(weather_positions),
+                    "redeemable_skipped": len(weather_positions) - len(sellable_positions),
+                    "sellable_positions": len(sellable_positions),
+                    "submitted": len(submitted),
+                    "position_errors": len(position_errors),
+                }
             self.last_error = "; ".join(position_errors)
         except Exception as exc:
             self.last_error = str(exc)

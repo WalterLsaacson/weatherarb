@@ -455,6 +455,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             ),
             flush=True,
         )
+        print(
+            "All-strategy forecast gate → {}".format(
+                "on" if trading.get("global_forecast_gate") else "off"
+            ),
+            flush=True,
+        )
     if not args.no_open:
         threading.Timer(0.3, lambda: webbrowser.open(board_url)).start()
     try:

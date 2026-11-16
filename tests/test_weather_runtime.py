@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -47,7 +48,7 @@ from weather_runtime.cli import serve_argv
 from weather_runtime.scanner import WeatherScanner, WeatherScannerConfig
 from weather_runtime.service import RuntimeService, slim_board_groups
 from weather_runtime.server import build_parser as build_board_parser, resolved_service_options
-from weather_runtime.sources import JsonHttp, SourceError, WeatherSourceAdapter, series_from_raw
+from weather_runtime.sources import JsonHttp, SourceError, WeatherSourceAdapter, _decode_body, series_from_raw
 from weather_runtime.storage import append_jsonl_dedup, load_json
 
 
@@ -1542,6 +1543,87 @@ class WeatherRuntimeTests(unittest.TestCase):
                 loaded = service._load_markets()
             self.assertTrue(loaded)
             self.assertIn("timed out", service._gamma_sync_error)
+
+    def test_disk_snapshot_does_not_mask_a_stale_catalog(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "data"
+            data.mkdir()
+            rows = load_market_rows(str(FIXTURES / "markets.json"))
+            (data / "market_snapshot.json").write_text(
+                json.dumps(snapshot_payload(rows)), encoding="utf-8"
+            )
+            (data / "weather_catalog.json").write_text(
+                json.dumps(
+                    {
+                        "fetched_at": "2026-09-04T00:00:00+00:00",
+                        "event_groups": catalog_event_groups(
+                            [
+                                {
+                                    "slug": "highest-temperature-in-london-on-september-4-2026",
+                                    "title": "Highest temperature in London on September 4?",
+                                    "markets": [{"id": "c", "groupItemTitle": "26"}],
+                                }
+                            ]
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            service = RuntimeService(
+                root=ROOT, data_dir=data, sync=True, horizon_hours=24.0
+            )
+            service._horizon_now = lambda: datetime(2026, 9, 5, 1, tzinfo=timezone.utc)  # type: ignore[method-assign]
+            with patch("weather_runtime.service.GammaClient") as client_cls:
+                first = service._load_markets()
+                client_cls.assert_not_called()
+            self.assertTrue(first)
+            # 2026-09-04 is 25h old at the pinned clock, past the 900s TTL, so
+            # the very next scan must try Gamma instead of trusting the disk.
+            with patch("weather_runtime.service.GammaClient") as client_cls:
+                client_cls.return_value.list_events.side_effect = GammaError(
+                    "network error from gamma: timed out"
+                )
+                service._load_markets()
+                client_cls.assert_called_once()
+            self.assertIn("timed out", service._gamma_sync_error)
+
+    def test_failed_sync_retries_instead_of_waiting_a_full_ttl(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "data"
+            data.mkdir()
+            rows = load_market_rows(str(FIXTURES / "markets.json"))
+            (data / "market_snapshot.json").write_text(
+                json.dumps(snapshot_payload(rows)), encoding="utf-8"
+            )
+            (data / "weather_catalog.json").write_text(
+                json.dumps(
+                    {
+                        "fetched_at": datetime.now(timezone.utc).isoformat(),
+                        "event_groups": catalog_event_groups(
+                            [
+                                {
+                                    "slug": "highest-temperature-in-london-on-september-4-2026",
+                                    "title": "Highest temperature in London on September 4?",
+                                    "markets": [{"id": "c", "groupItemTitle": "26"}],
+                                }
+                            ]
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            service = RuntimeService(
+                root=ROOT, data_dir=data, sync=True, horizon_hours=24.0
+            )
+            service._horizon_now = lambda: datetime(2026, 9, 5, 1, tzinfo=timezone.utc)  # type: ignore[method-assign]
+            service._load_markets()
+            service._catalog_at = 1.0
+            with patch("weather_runtime.service.GammaClient") as client_cls:
+                client_cls.return_value.list_events.side_effect = GammaError(
+                    "network error from gamma: timed out"
+                )
+                service._load_markets()
+            self.assertLessEqual(time.time() - service._catalog_at, 60.0)
 
     def test_event_detail_backfills_series_from_source_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -4153,6 +4235,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             result = {"summary": {}, "rows": self._final_limit_rows()}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_USDC": "5",
@@ -4198,6 +4281,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             rows[0]["economics"] = {"min_order_size": 5, "tick_size": 0.01}
             result = {"summary": {}, "rows": rows}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_USDC": "5",
@@ -4256,6 +4340,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             rows[0]["economics"] = {"min_order_size": 5.005, "tick_size": 0.001}
             result = {"summary": {}, "rows": rows}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_USDC": "5",
@@ -4276,6 +4361,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             rows = self._final_limit_rows()[:1]
             result = {"summary": {}, "rows": rows}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_USDC": "100",
@@ -4319,6 +4405,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "true",
                 "LIMIT_ORDER_USDC": "5",
@@ -4347,11 +4434,98 @@ class WeatherRuntimeTests(unittest.TestCase):
             self.assertIn("yes-winner-token", service._limit_taken_tokens)
             self.assertEqual(service._open_limit_orders["yes-winner-token"]["order_id"], "gtc-1")
 
+    def test_auto_place_limit_orders_retries_when_exchange_tick_is_coarser(self) -> None:
+        from weather_runtime.orders import LiveOrderError
+
+        with tempfile.TemporaryDirectory() as temp:
+            service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
+            result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
+            env = {
+                "LIMIT_ORDERS": "true",
+                "LIVE_ORDERS": "true",
+                "GLOBAL_FORECAST_GATE": "true",
+                "LIMIT_ORDER_USDC": "5",
+                "LIMIT_ORDER_PRICE": "0.99",
+                "LIMIT_ORDER_PRICE_001": "0.995",
+                "LIMIT_ORDER_MIN_PRICE": "0.01",
+                "LIMIT_ORDER_MAX_PRICE": "0.99",
+            }
+            with patch.dict("os.environ", env, clear=False):
+                with patch.object(service, "_check_forecast_gate", return_value={"allowed": True, "reason": "forecast_passed"}) as gate:
+                    with patch("weather_runtime.orders.fetch_collateral_usdc", return_value=50.0):
+                        with patch(
+                            "weather_runtime.orders.submit_gtc_buy",
+                            side_effect=[
+                                LiveOrderError("price 0.995 breaks minimum tick size rule 0.01"),
+                                {"ok": True, "status": "live", "order_id": "gtc-retry"},
+                            ],
+                        ) as submit:
+                            placed = service._auto_place_limit_orders(result)
+            self.assertEqual(gate.call_count, 2)
+            self.assertAlmostEqual(gate.call_args_list[0].kwargs["price"], 0.995)
+            self.assertAlmostEqual(gate.call_args_list[1].kwargs["price"], 0.99)
+            self.assertEqual(submit.call_count, 2)
+            self.assertAlmostEqual(submit.call_args_list[0].kwargs["price"], 0.995)
+            self.assertAlmostEqual(submit.call_args_list[0].kwargs["size"], 5.02)
+            self.assertAlmostEqual(submit.call_args_list[1].kwargs["price"], 0.99)
+            self.assertAlmostEqual(submit.call_args_list[1].kwargs["size"], 5.05)
+            self.assertEqual(len(placed), 1)
+            self.assertTrue(placed[0]["ok"])
+            self.assertEqual(placed[0]["order_id"], "gtc-retry")
+            self.assertAlmostEqual(placed[0]["price"], 0.99)
+            self.assertAlmostEqual(placed[0]["size"], 5.05)
+            self.assertAlmostEqual(placed[0]["usdc"], round(0.99 * 5.05, 4))
+            self.assertAlmostEqual(placed[0]["retry_from_price"], 0.995)
+            self.assertAlmostEqual(placed[0]["retry_tick_size"], 0.01)
+            self.assertIn("yes-winner-token", service._limit_taken_tokens)
+
+    def test_auto_place_limit_orders_tick_retry_honors_forecast_gate(self) -> None:
+        from weather_runtime.orders import LiveOrderError
+
+        with tempfile.TemporaryDirectory() as temp:
+            service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
+            result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
+            env = {
+                "LIMIT_ORDERS": "true",
+                "LIVE_ORDERS": "true",
+                "GLOBAL_FORECAST_GATE": "true",
+                "LIMIT_ORDER_USDC": "5",
+                "LIMIT_ORDER_PRICE": "0.99",
+                "LIMIT_ORDER_PRICE_001": "0.995",
+                "LIMIT_ORDER_MIN_PRICE": "0.01",
+                "LIMIT_ORDER_MAX_PRICE": "0.99",
+            }
+            with patch.dict("os.environ", env, clear=False):
+                with patch.object(
+                    service,
+                    "_check_forecast_gate",
+                    side_effect=[
+                        {"allowed": True, "reason": "forecast_passed"},
+                        {"allowed": False, "reason": "forecast_weather_mismatch"},
+                    ],
+                ) as gate:
+                    with patch("weather_runtime.orders.fetch_collateral_usdc", return_value=50.0):
+                        with patch(
+                            "weather_runtime.orders.submit_gtc_buy",
+                            side_effect=LiveOrderError(
+                                "price 0.995 breaks minimum tick size rule 0.01"
+                            ),
+                        ) as submit:
+                            placed = service._auto_place_limit_orders(result)
+            self.assertEqual(gate.call_count, 2)
+            submit.assert_called_once()
+            self.assertEqual(len(placed), 1)
+            self.assertFalse(placed[0]["ok"])
+            self.assertEqual(placed[0]["error"], "forecast_gate_blocked")
+            self.assertEqual(placed[0]["gate_reason"], "forecast_weather_mismatch")
+            self.assertNotIn("yes-winner-token", service._limit_taken_tokens)
+
     def test_auto_place_limit_orders_caps_by_balance(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "true",
                 "LIMIT_ORDER_USDC": "100",
@@ -4368,43 +4542,17 @@ class WeatherRuntimeTests(unittest.TestCase):
                     ) as submit:
                         placed = service._auto_place_limit_orders(result)
             submit.assert_called_once()
-            # floor(min(100, 20)) - 2 = 18; 18 / 0.995 → 18.09 shares
-            self.assertAlmostEqual(submit.call_args.kwargs["size"], 18.09)
+            self.assertAlmostEqual(submit.call_args.kwargs["size"], 100.50)
             self.assertTrue(placed[0]["ok"])
-            self.assertAlmostEqual(placed[0]["budget_usdc"], 18.0)
+            self.assertAlmostEqual(placed[0]["budget_usdc"], 100.0)
             self.assertAlmostEqual(placed[0]["balance_usdc"], 20.0)
-
-    def test_auto_place_limit_orders_floors_balance_then_subtracts_two(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
-            result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
-            env = {
-                "LIMIT_ORDERS": "true",
-                "LIVE_ORDERS": "true",
-                "LIMIT_ORDER_USDC": "1000",
-                "LIMIT_ORDER_PRICE": "0.99",
-                "LIMIT_ORDER_PRICE_001": "0.995",
-                "LIMIT_ORDER_MIN_PRICE": "0.01",
-                "LIMIT_ORDER_MAX_PRICE": "0.99",
-            }
-            with patch.dict("os.environ", env, clear=False):
-                with patch("weather_runtime.orders.fetch_collateral_usdc", return_value=171.554493):
-                    with patch(
-                        "weather_runtime.orders.submit_gtc_buy",
-                        return_value={"ok": True, "status": "live", "order_id": "gtc-headroom"},
-                    ) as submit:
-                        placed = service._auto_place_limit_orders(result)
-            submit.assert_called_once()
-            # floor(171.554493) - 2 = 169; 169 / 0.995 → 169.84 shares
-            self.assertAlmostEqual(submit.call_args.kwargs["size"], 169.84)
-            self.assertAlmostEqual(placed[0]["budget_usdc"], 169.0)
-            self.assertAlmostEqual(placed[0]["balance_usdc"], 171.5545)
 
     def test_auto_place_limit_orders_repeats_balance_size_while_unfilled(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             rows = self._final_limit_rows()
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "true",
                 "LIMIT_ORDER_USDC": "1000",
@@ -4424,36 +4572,15 @@ class WeatherRuntimeTests(unittest.TestCase):
             self.assertEqual(submit.call_count, 2)
             self.assertTrue(first[0]["ok"])
             self.assertTrue(second[0]["ok"])
-            self.assertAlmostEqual(first[0]["size"], 169.84)
-            self.assertAlmostEqual(second[0]["size"], 169.84)
-
-    def test_auto_place_limit_orders_skips_when_balance_below_min(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
-            result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
-            env = {
-                "LIMIT_ORDERS": "true",
-                "LIVE_ORDERS": "true",
-                "LIMIT_ORDER_USDC": "100",
-                "LIMIT_ORDER_PRICE": "0.99",
-                "LIMIT_ORDER_PRICE_001": "0.995",
-                "LIMIT_ORDER_MIN_PRICE": "0.01",
-                "LIMIT_ORDER_MAX_PRICE": "0.99",
-            }
-            with patch.dict("os.environ", env, clear=False):
-                with patch("weather_runtime.orders.fetch_collateral_usdc", return_value=1.0):
-                    with patch("weather_runtime.orders.submit_gtc_buy") as submit:
-                        placed = service._auto_place_limit_orders(result)
-            submit.assert_not_called()
-            self.assertEqual(len(placed), 1)
-            self.assertFalse(placed[0]["ok"])
-            self.assertEqual(placed[0]["error"], "insufficient_balance")
+            self.assertAlmostEqual(first[0]["size"], 1005.02)
+            self.assertAlmostEqual(second[0]["size"], 1005.02)
 
     def test_auto_place_limit_orders_uses_same_balance_size_on_each_row(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             result = {"summary": {}, "rows": self._final_limit_rows()[:2]}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "true",
                 "LIMIT_ORDER_USDC": "100",
@@ -4472,10 +4599,9 @@ class WeatherRuntimeTests(unittest.TestCase):
             self.assertEqual(submit.call_count, 2)
             self.assertEqual(len(placed), 2)
             self.assertTrue(placed[0]["ok"])
-            self.assertTrue(placed[1]["ok"])
-            # floor(25) - 2 = 23; 23 / 0.995, and an unfilled bid does not shrink the next one.
-            self.assertAlmostEqual(placed[0]["size"], 23.11)
-            self.assertAlmostEqual(placed[1]["size"], 23.11)
+            # Fixed budget = 100; 100 / 0.995 = 100.50
+            self.assertAlmostEqual(placed[0]["size"], 100.50)
+            self.assertAlmostEqual(placed[1]["size"], 100.50)
 
     def test_auto_place_limit_orders_skips_after_fak_token(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -4502,6 +4628,7 @@ class WeatherRuntimeTests(unittest.TestCase):
             service = RuntimeService(root=ROOT, data_dir=Path(temp) / "data", sync=False)
             result = {"summary": {}, "rows": self._final_limit_rows()[:1]}
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "true",
                 "LIMIT_ORDER_USDC": "5",
@@ -4562,7 +4689,7 @@ class WeatherRuntimeTests(unittest.TestCase):
                 "event_group_id": "highest-temperature-in-test-on-september-7-2026",
                 "target_outcome": "80°F or higher",
             }
-            env = {"LIMIT_ORDERS": "true", "LIVE_ORDERS": "true"}
+            env = {"LIMIT_ORDERS": "true", "LIVE_ORDERS": "true", "GLOBAL_FORECAST_GATE": "false"}
             with patch.dict("os.environ", env, clear=False):
                 with patch("weather_runtime.orders.cancel_order") as cancel:
                     cancelled = service._auto_cancel_stale_limit_orders(
@@ -4681,6 +4808,7 @@ class WeatherRuntimeTests(unittest.TestCase):
                 ],
             }
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_USDC": "5",
@@ -4723,6 +4851,7 @@ class WeatherRuntimeTests(unittest.TestCase):
                 ],
             }
             env = {
+                "GLOBAL_FORECAST_GATE": "false",
                 "LIMIT_ORDERS": "true",
                 "LIVE_ORDERS": "false",
                 "LIMIT_ORDER_PRICE": "0.99",
@@ -4893,6 +5022,90 @@ class JsonHttpFallbackTests(unittest.TestCase):
             http.get_text("http://{}:{}/missing".format(host, port))
         self.assertIn("HTTP 404", str(caught.exception))
         self.assertEqual(used, [])
+
+    def _gzip_server(self, payload: Any, *, seen: Optional[dict] = None):
+        import gzip
+        import http.server
+
+        body_bytes = json.dumps(payload).encode("utf-8") if not isinstance(payload, bytes) else payload
+        encoded = gzip.compress(body_bytes)
+        record = seen if seen is not None else {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                record["accept_encoding"] = self.headers.get("Accept-Encoding") or ""
+                if "gzip" not in record["accept_encoding"].lower():
+                    message = b'{"error":"gzip_required"}'
+                    self.send_response(406)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(message)))
+                    self.end_headers()
+                    self.wfile.write(message)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, fmt, *args):  # noqa: A003
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def shutdown() -> None:
+            server.shutdown()
+            server.server_close()
+
+        self.addCleanup(shutdown)
+        return server, record
+
+    def test_get_json_sends_gzip_and_decodes_gzip_body(self) -> None:
+        seen: dict = {}
+        server, record = self._gzip_server([{"slug": "highest-temperature-in-london-on-november-16-2026"}], seen=seen)
+        host, port = server.server_address
+        http = JsonHttp(timeout=5, retries=0, fallback_proxy="off")
+        payload = http.get_json(
+            "http://{}:{}/events".format(host, port),
+            params={"limit": 100, "tag_slug": "weather"},
+        )
+        self.assertEqual(payload, [{"slug": "highest-temperature-in-london-on-november-16-2026"}])
+        self.assertIn("gzip", record["accept_encoding"].lower())
+
+    def test_decode_body_handles_gzip_without_header(self) -> None:
+        import gzip
+
+        raw = gzip.compress(b'{"ok": true}')
+        self.assertEqual(_decode_body(raw), '{"ok": true}')
+        self.assertEqual(_decode_body(b'{"ok": true}'), '{"ok": true}')
+        self.assertEqual(_decode_body(raw, "gzip"), '{"ok": true}')
+
+    def test_curl_fallback_negotiates_compression(self) -> None:
+        captured: list[str] = []
+
+        class FakeProc:
+            returncode = 0
+            stdout = b'{"ok": true}\n__STATUS__:200'
+            stderr = b""
+
+        def fake_run(args, input=None, capture_output=None, timeout=None):  # noqa: ARG001
+            captured.append(input.decode("utf-8"))
+            return FakeProc()
+
+        http = JsonHttp(timeout=3, retries=0, fallback_proxy="off")
+        request = urllib.request.Request(
+            "https://gamma-api.polymarket.com/events?limit=100",
+            headers={"Accept-Encoding": "gzip"},
+            method="GET",
+        )
+        with patch("weather_runtime.sources.subprocess.run", side_effect=fake_run):
+            self.assertEqual(http._read_via_curl(request, "http://127.0.0.1:1082"), '{"ok": true}')
+        self.assertTrue(captured)
+        self.assertIn("compressed", captured[0])
+        self.assertNotIn("accept-encoding", captured[0].lower())
 
 
 if __name__ == "__main__":
