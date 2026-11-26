@@ -88,6 +88,9 @@ _HTTP_FAIL_COOLDOWN_S = 120.0
 _DIRECT_DOWN_HOLD_S = 45.0
 _LOCAL_HTTP_FALLBACK = "http://127.0.0.1:1082"
 _DEFAULT_HTTP_CACHE_TTL_S = 300.0
+_HTTP_CACHE_MAX_ENTRIES = 256
+_HTTP_FAIL_MAX_ENTRIES = 256
+_PREVIOUS_SERIES_CACHE_MAX_ENTRIES = 256
 # Synoptic closes connections when many stations are fetched at once.
 _DEFAULT_PREFETCH_WORKERS = 4
 _WU_POST_CLOSE_REFRESH_HOURS = 3.0
@@ -839,6 +842,25 @@ class WeatherSourceAdapter:
     def _cache_key(self, url: str, params: dict[str, Any]) -> tuple[str, str]:
         return (url, json.dumps(params or {}, sort_keys=True, default=str))
 
+    def _prune_http_caches(self) -> None:
+        """Evict expired and oldest entries, including unused request windows."""
+        current = time.time()
+        with self._http_lock:
+            for key, (created, _) in list(self._http_cache.items()):
+                if current - created >= self.http_cache_ttl_s:
+                    self._http_cache.pop(key, None)
+            for key, failed_at in list(self._http_fail.items()):
+                if current - failed_at >= _HTTP_FAIL_COOLDOWN_S:
+                    self._http_fail.pop(key, None)
+            for cache, maximum, age in (
+                (self._http_cache, _HTTP_CACHE_MAX_ENTRIES, lambda item: item[1][0]),
+                (self._http_fail, _HTTP_FAIL_MAX_ENTRIES, lambda item: item[1]),
+            ):
+                overflow = len(cache) - maximum
+                if overflow > 0:
+                    for key, _ in sorted(cache.items(), key=age)[:overflow]:
+                        cache.pop(key, None)
+
     def _is_wunderground(self, rule: WeatherRule) -> bool:
         source = rule.source
         provider = str(source.get("provider") or "").lower()
@@ -902,6 +924,7 @@ class WeatherSourceAdapter:
         return url, params, headers or None
 
     def _payload(self, rule: WeatherRule, *, now: Optional[datetime] = None) -> tuple[Any, str]:
+        self._prune_http_caches()
         source = rule.source
         if isinstance(source.get("static"), dict):
             payload = self._normalize_payload(rule, source["static"])
@@ -954,11 +977,13 @@ class WeatherSourceAdapter:
             except SourceError:
                 with self._http_lock:
                     self._http_fail[cache_key] = time.time()
+                self._prune_http_caches()
                 raise
             except Exception:
                 # Any unexpected leader failure must still free waiters.
                 with self._http_lock:
                     self._http_fail[cache_key] = time.time()
+                self._prune_http_caches()
                 raise
             # WRH timeseries requests english/temp|F; if Synoptic omits UNITS, treat as F.
             if "synopticdata.com" in url and isinstance(payload, dict):
@@ -977,6 +1002,7 @@ class WeatherSourceAdapter:
                 with self._http_lock:
                     self._http_cache[cache_key] = (time.time(), payload)
                     self._http_fail.pop(cache_key, None)
+                self._prune_http_caches()
             return payload, url
         finally:
             if owner and wait_event is not None:
@@ -1213,7 +1239,8 @@ class WeatherSourceAdapter:
         prev_end = end - timedelta(days=1)
         day_key = prev_start.astimezone(zone).date().isoformat()
         cache_key = (station, day_key)
-        cached = self._previous_series_cache.get(cache_key)
+        with self._http_lock:
+            cached = self._previous_series_cache.get(cache_key)
         if cached is not None:
             return cached
         source = dict(rule.source)
@@ -1246,7 +1273,10 @@ class WeatherSourceAdapter:
         except Exception:
             return []
         series = list(evidence.series or [])
-        self._previous_series_cache[cache_key] = series
+        with self._http_lock:
+            self._previous_series_cache[cache_key] = series
+            while len(self._previous_series_cache) > _PREVIOUS_SERIES_CACHE_MAX_ENTRIES:
+                self._previous_series_cache.pop(next(iter(self._previous_series_cache)))
         return series
 
     def drain_synoptic_watch(self) -> list[dict[str, Any]]:
@@ -1754,6 +1784,7 @@ class WeatherSourceAdapter:
         return self._fetch_awc_metar(rule)
 
     def _fetch_awc_metar(self, rule: WeatherRule) -> Any:
+        self._prune_http_caches()
         station = str(rule.source.get("station_id") or "").strip().upper()
         if not station:
             raise SourceError("awc station missing")
@@ -1777,12 +1808,14 @@ class WeatherSourceAdapter:
         except SourceError:
             with self._http_lock:
                 self._http_fail[cache_key] = time.time()
+            self._prune_http_caches()
             raise
         payload = self._awc_observations(raw)
         if self.http_cache_ttl_s:
             with self._http_lock:
                 self._http_cache[cache_key] = (time.time(), payload)
                 self._http_fail.pop(cache_key, None)
+            self._prune_http_caches()
         return payload
 
     def _awc_range_confirmed(self, rule: WeatherRule, wrh_payload: Any, awc_payload: Any) -> bool:

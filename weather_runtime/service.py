@@ -997,9 +997,11 @@ class RuntimeService:
             rotated = path.with_name(path.name + ".old")
             try:
                 path.replace(rotated)
+                self._jsonl_key_cache.pop(str(path), None)
             except OSError:
                 try:
                     path.unlink()
+                    self._jsonl_key_cache.pop(str(path), None)
                 except OSError:
                     pass
 

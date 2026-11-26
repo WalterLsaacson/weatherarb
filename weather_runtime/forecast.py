@@ -18,6 +18,7 @@ from .station_tz import coordinates_for_station
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 _DEFAULT_FORECAST_CACHE_TTL_S = 3600.0
+_FORECAST_CACHE_MAX_ENTRIES = 256
 
 
 def classify_wmo_daily(code: Any) -> str:
@@ -87,6 +88,12 @@ class OpenMeteoForecastAdapter:
         cache_key = (station, event_day_text)
         current_time = time.monotonic()
         with self._lock:
+            expired = [
+                key for key, (stored_at, _) in self._cache.items()
+                if current_time - stored_at >= self.cache_ttl_s
+            ]
+            for key in expired:
+                self._cache.pop(key, None)
             cached = self._cache.get(cache_key)
             if cached is not None and current_time - cached[0] < self.cache_ttl_s:
                 return cached[1]
@@ -160,4 +167,6 @@ class OpenMeteoForecastAdapter:
 
         with self._lock:
             self._cache[cache_key] = (current_time, result)
+            while len(self._cache) > _FORECAST_CACHE_MAX_ENTRIES:
+                self._cache.pop(next(iter(self._cache)))
         return result
