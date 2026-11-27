@@ -29,6 +29,7 @@ from .rules import (
     normalize_market,
     source_matches,
     validate_event_group_siblings,
+    load_timezone,
 )
 from .sources import WeatherSourceAdapter, sample_set_of
 from .station_tz import coordinates_for_station
@@ -172,6 +173,7 @@ class WeatherScannerConfig:
     sweep_tail_leader_min: float = 0.99
     sweep_tail_loser_max: float = 0.01
     sweep_tail_min_legs: int = 3
+    sweep_tail_extreme_delay_min: float = 20.0
     require_manual_approval: bool = True
     require_explicit_fee: bool = True
     require_market_constraints: bool = True
@@ -1179,6 +1181,27 @@ class WeatherScanner:
                     })
                     rows.append(base)
                     continue
+                metric_key = {"daily_max": "max", "daily_min": "min"}.get(rule.metric)
+                extreme_end = (
+                    snapshot.get(f"{metric_key}_window_end_local")
+                    if snapshot is not None and metric_key
+                    else None
+                )
+                if extreme_end:
+                    try:
+                        extreme_deadline = datetime.fromisoformat(extreme_end).replace(
+                            tzinfo=load_timezone(rule.timezone)
+                        ) + timedelta(minutes=float(self.config.sweep_tail_extreme_delay_min))
+                    except (TypeError, ValueError):
+                        extreme_deadline = None
+                    if extreme_deadline is not None and current.astimezone(extreme_deadline.tzinfo) < extreme_deadline:
+                        base.update({
+                            "status": "no_trade",
+                            "reason": "sweep_tail_before_extreme_delay",
+                            "sweep_tail": sweep_tail,
+                        })
+                        rows.append(base)
+                        continue
                 leader_bucket = bucket_for_outcome(
                     sweep_tail["leader_outcome"], rule.buckets
                 )

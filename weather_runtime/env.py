@@ -85,6 +85,9 @@ def trading_config() -> dict[str, Any]:
         "sweep_tail_min_legs": int(
             as_float(os.environ.get("SWEEP_TAIL_MIN_LEGS"), 3.0) or 3.0
         ),
+        "sweep_tail_extreme_delay_min": float(
+            as_float(os.environ.get("SWEEP_TAIL_EXTREME_DELAY_MIN"), 20.0) or 20.0
+        ),
         "max_order_usdc": float(as_float(os.environ.get("MAX_ORDER_USDC"), 5.0) or 5.0),
         "min_net_edge": float(as_float(os.environ.get("MIN_NET_EDGE"), 0.0075) or 0.0075),
         "max_ask": float(as_float(os.environ.get("MAX_ASK"), 0.995) or 0.995),
@@ -132,6 +135,7 @@ def public_trading_status() -> dict[str, Any]:
         "sweep_tail_leader_min": cfg["sweep_tail_leader_min"],
         "sweep_tail_loser_max": cfg["sweep_tail_loser_max"],
         "sweep_tail_min_legs": cfg["sweep_tail_min_legs"],
+        "sweep_tail_extreme_delay_min": cfg["sweep_tail_extreme_delay_min"],
         "has_private_key": cfg["has_private_key"],
         "has_api_creds": cfg["has_api_creds"],
         "has_funder": bool(cfg["funder"]),

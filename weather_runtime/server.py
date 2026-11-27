@@ -382,6 +382,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         sweep_tail_leader_min=float(trading["sweep_tail_leader_min"]),
         sweep_tail_loser_max=float(trading["sweep_tail_loser_max"]),
         sweep_tail_min_legs=int(trading["sweep_tail_min_legs"]),
+        sweep_tail_extreme_delay_min=float(trading["sweep_tail_extreme_delay_min"]),
         target_shares=max(1.0, float(trading["max_order_usdc"]) * 1000.0),
     )
     live = bool(trading["live_orders"])
