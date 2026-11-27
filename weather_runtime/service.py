@@ -48,6 +48,7 @@ from .scanner import (
     WeatherScanner,
     WeatherScannerConfig,
     extrema_from_rows,
+    is_regime_change_snapshot,
 )
 from .sources import JsonHttp, series_from_raw
 from .storage import (
@@ -1845,6 +1846,8 @@ class RuntimeService:
             reason = str(row.get("reason") or "")
             diurnal = reason in DIURNAL_REASONS
             sweep_tail = reason in SWEEP_TAIL_REASONS
+            if sweep_tail and is_regime_change_snapshot(row.get("diurnal")):
+                continue
             keys = _instrument_keys(row, token_id)
             if diurnal:
                 if not _diurnal_side_enabled(cfg, row):
@@ -2334,6 +2337,18 @@ class RuntimeService:
         if not token_id:
             return {"ok": False, "error": "missing_token", "row": _slim_row(row)}
         row_reason = str(row.get("reason") or "")
+        sweep_tail_row = (
+            row_reason in SWEEP_TAIL_REASONS
+            or str(row.get("match_reason") or "") in SWEEP_TAIL_REASONS
+            or isinstance(row.get("sweep_tail"), dict)
+            or token_ledger == "sweep_tail"
+        )
+        if sweep_tail_row and is_regime_change_snapshot(row.get("diurnal")):
+            return {
+                "ok": False,
+                "error": "sweep_tail_regime_change",
+                "row": _slim_row(row),
+            }
         diurnal_ledger = token_ledger == "diurnal" or (
             token_ledger == "finality" and row_reason in DIURNAL_REASONS
         )

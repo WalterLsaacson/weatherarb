@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -328,6 +329,91 @@ class SweepTailTests(unittest.TestCase):
                         require_locked_no=False,
                         token_ledger="sweep_tail",
                     )
+
+    def test_scan_blocks_sweep_tail_on_regime_change(self) -> None:
+        snapshots = [
+            {"block_reason": "regime_change"},
+            {"phase": "regime_change"},
+            {"continuity": {"status": "regime_change"}},
+            {
+                "block_reason": "forecast_weather_mismatch",
+                "phase": "forecast_weather_mismatch",
+                "continuity": {"status": "regime_change"},
+            },
+        ]
+        for metric in ("daily_max", "daily_min"):
+            for snapshot in snapshots:
+                with self.subTest(metric=metric, snapshot=snapshot):
+                    scanner = _scanner()
+                    rules = [replace(rule, metric=metric) for rule in load_rules(FIXTURES / "rules.json")]
+                    with patch.object(scanner, "_diurnal_snapshot", return_value=snapshot):
+                        result = scanner.scan(
+                            [normalize_market(row) for row in _market_payloads()],
+                            rules,
+                            books=_books(),
+                            now=SCAN_NOW,
+                            fetch_books=False,
+                        )
+                    self.assertEqual(len(result["rows"]), 11)
+                    self.assertEqual(result["summary"]["sweep_tail_opportunities"], 0)
+                    self.assertTrue(all(row["status"] == "no_trade" for row in result["rows"]))
+                    self.assertTrue(all(row["reason"] == "sweep_tail_regime_change" for row in result["rows"]))
+                    self.assertTrue(all(row["diurnal"] == snapshot for row in result["rows"]))
+
+    def test_scan_keeps_sweep_tail_without_regime_change(self) -> None:
+        for snapshot in (None, {}, {"phase": "ready", "continuity": {"status": "stable"}}):
+            with self.subTest(snapshot=snapshot):
+                scanner = _scanner()
+                with patch.object(scanner, "_diurnal_snapshot", return_value=snapshot):
+                    result = scanner.scan(
+                        [normalize_market(row) for row in _market_payloads()],
+                        load_rules(FIXTURES / "rules.json"),
+                        books=_books(), now=SCAN_NOW, fetch_books=False,
+                    )
+                self.assertEqual(result["summary"]["sweep_tail_opportunities"], 11)
+
+    def test_live_and_direct_sweep_tail_block_regime_change(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            service = RuntimeService(
+                root=ROOT, data_dir=Path(temp) / "data", sync=False,
+                scanner_config=WeatherScannerConfig(sweep_tail_enabled=True),
+            )
+            for side, reason in (("YES", SWEEP_TAIL_WINNER_YES), ("NO", SWEEP_TAIL_LOSER_NO)):
+                row = {
+                    "status": "opportunity", "order_side": "BUY",
+                    "book_token_id": "sweep-token", "event_group_id": "sweep-event",
+                    "target_outcome": "26", "trade_side": side, "reason": reason,
+                    "diurnal": {
+                        "block_reason": "forecast_weather_mismatch",
+                        "continuity": {"status": "regime_change"},
+                    },
+                }
+                with self.subTest(side=side):
+                    with patch.dict(os.environ, {"LIVE_ORDERS": "true", "SWEEP_TAIL_ORDERS": "true"}):
+                        with patch.object(service, "take_opportunity") as take:
+                            self.assertEqual(service._auto_take_opportunities({"rows": [row]}), [])
+                            take.assert_not_called()
+                    for blocked_scan in (False, True):
+                        candidate = copy.deepcopy(row)
+                        if blocked_scan:
+                            candidate.update(status="no_trade", reason="sweep_tail_regime_change", sweep_tail={"leader_outcome": "26"})
+                        service.last_result = {"rows": [candidate]}
+                        for ledger in ("finality", "sweep_tail"):
+                            with self.subTest(blocked_scan=blocked_scan, ledger=ledger):
+                                with patch("weather_runtime.service.GammaClient") as gamma, patch(
+                                    "weather_runtime.orders.fetch_collateral_usdc"
+                                ) as balance, patch("weather_runtime.orders.submit_fak_buy") as submit:
+                                    result = service.take_opportunity(
+                                        event_group_id="sweep-event", target_outcome="26",
+                                        live=True, require_locked_no=False, token_ledger=ledger,
+                                    )
+                                self.assertFalse(result["ok"])
+                                self.assertEqual(result["error"], "sweep_tail_regime_change")
+                                gamma.assert_not_called()
+                                balance.assert_not_called()
+                                submit.assert_not_called()
+            self.assertFalse(service._sweep_tail_taken_tokens)
+            self.assertFalse((service.data_dir / "orders.jsonl").exists())
 
     def test_live_sweep_tail_allows_partial_leg_groups(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

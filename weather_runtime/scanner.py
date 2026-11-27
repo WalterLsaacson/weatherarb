@@ -121,6 +121,20 @@ def _is_sweep_tail_reason(reason: Any) -> bool:
     return str(reason or "") in SWEEP_TAIL_REASONS
 
 
+def is_regime_change_snapshot(snapshot: Any) -> bool:
+    if not isinstance(snapshot, dict):
+        return False
+    continuity = snapshot.get("continuity")
+    return (
+        str(snapshot.get("block_reason") or "") == "regime_change"
+        or str(snapshot.get("phase") or "") == "regime_change"
+        or (
+            isinstance(continuity, dict)
+            and str(continuity.get("status") or "") == "regime_change"
+        )
+    )
+
+
 def extrema_from_rows(rows: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     extrema: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -1157,6 +1171,14 @@ class WeatherScanner:
                 base["diurnal"] = snapshot
             sweep_tail = sweep_tail_by_group.get(_norm_event_id(rule.event_group_id))
             if sweep_tail is not None:
+                if is_regime_change_snapshot(snapshot):
+                    base.update({
+                        "status": "no_trade",
+                        "reason": "sweep_tail_regime_change",
+                        "sweep_tail": sweep_tail,
+                    })
+                    rows.append(base)
+                    continue
                 leader_bucket = bucket_for_outcome(
                     sweep_tail["leader_outcome"], rule.buckets
                 )
