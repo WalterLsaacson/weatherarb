@@ -137,6 +137,25 @@ class ReverseScannerTests(unittest.TestCase):
             self.assertAlmostEqual(economics["execution_shares"], 120.0, places=2)
             self.assertAlmostEqual(economics["execution_price"], 1.0 / 120.0, places=6)
 
+    def test_ask_below_market_tick_is_rejected(self) -> None:
+        # 0.01-tick books cannot quote 0.005; rounding would send price 0.
+        payload = json.loads((FIXTURES / "books.json").read_text(encoding="utf-8"))
+        books: dict[str, Book] = {}
+        for token_id in payload:
+            books[token_id] = Book(
+                token_id=token_id,
+                best_ask=0.005,
+                best_bid=0.001,
+                asks=[{"price": 0.005, "size": 500.0}],
+                bids=[{"price": 0.001, "size": 10}],
+                tick_size=0.01,
+                min_order_size=5,
+                fetched_at=SCAN_NOW.isoformat(),
+            )
+        rows = [row for row in _scan(_scanner(), books)["rows"] if row.get("reverse")]
+        self.assertTrue(rows)
+        self.assertEqual({row["reason"] for row in rows}, {"reverse_below_tick"})
+
     def test_thin_reverse_book_is_rejected(self) -> None:
         # 0.01 * 5 shares = $0.05, below the $0.20 depth floor.
         result = _scan(_scanner(), _books(ask=0.01, size=5.0))

@@ -785,6 +785,17 @@ class WeatherScanner:
         ):
             row.update({"status": "no_trade", "reason": "market_constraints_missing"})
             return
+        if best_ask + 1e-12 < float(tick or 0.0):
+            # A 0.01-tick book cannot quote 0.001-0.009; submitting would round
+            # the price to zero and the exchange would reject it.
+            row.update(
+                {
+                    "status": "no_trade",
+                    "reason": "reverse_below_tick",
+                    "economics": {"best_ask": best_ask, "tick_size": tick},
+                }
+            )
+            return
         depth_shares = ask_depth(book, max_price=max_price)
         depth_usdc = depth_shares * best_ask
         if depth_usdc < float(self.config.reverse_min_depth_usdc):
