@@ -1156,6 +1156,7 @@ class RuntimeService:
                     "latest.json",
                     "diurnal_seen.json",
                     "sweep_tail_opportunities.jsonl",
+                    "reverse_opportunities.jsonl",
                 }:
                     continue
                 if name.endswith(_DATA_CLEANUP_DELETE_SUFFIXES) or name.endswith(".jsonl.old"):
@@ -1425,6 +1426,101 @@ class RuntimeService:
                 key_cache=self._jsonl_key_cache,
             )
 
+    def _persist_reverse(self, result: dict[str, Any]) -> None:
+        """Append reverse-only signals and final buckets to their own log.
+
+        ``candidates.jsonl`` is truncated by the data-cleanup job, so the paper
+        ledger needs an append-only file. Every opportunity keeps the exact
+        ticket we would have bought (token, price, shares), and every event
+        that reaches a final source bucket gets one resolution row, which is
+        enough to replay the run and score it against Gamma.
+        """
+
+        stamp = str((result.get("summary") or {}).get("scanned_at") or "")
+        rows = [row for row in result.get("rows") or [] if isinstance(row, dict)]
+        opportunities: list[dict[str, Any]] = []
+        resolutions: list[dict[str, Any]] = []
+        seen_resolution: set[str] = set()
+        for row in rows:
+            economics = row.get("economics") if isinstance(row.get("economics"), dict) else {}
+            observation = row.get("observation") if isinstance(row.get("observation"), dict) else {}
+            event_id = str(row.get("event_group_id") or "")
+            if row.get("reverse") and row.get("status") == "opportunity":
+                opportunities.append(
+                    {
+                        "record_type": "opportunity",
+                        "scan_at": stamp,
+                        "event_group_id": event_id,
+                        "market_id": row.get("market_id"),
+                        "outcome": str(
+                            row.get("target_outcome") or row.get("matched_outcome") or ""
+                        ),
+                        "trade_side": row.get("trade_side"),
+                        "token_id": row.get("book_token_id") or row.get("winning_token_id"),
+                        "forward_token_id": row.get("forward_token_id"),
+                        "forward_trade_side": row.get("forward_trade_side"),
+                        "forward_reason": row.get("forward_reason"),
+                        "reason": row.get("reason"),
+                        "source_status": row.get("source_status"),
+                        "best_ask": economics.get("best_ask"),
+                        "execution_price": economics.get("execution_price"),
+                        "execution_shares": economics.get("execution_shares"),
+                        "notional_usdc": economics.get("notional_usdc"),
+                        "ask_depth_usdc": economics.get("ask_depth_usdc"),
+                        "tick_size": economics.get("tick_size"),
+                        "evidence_hash": observation.get("evidence_hash"),
+                    }
+                )
+            if event_id and str(observation.get("status") or "") == "final":
+                evidence = str(
+                    observation.get("evidence_hash")
+                    or observation.get("observed_at")
+                    or observation.get("source_timestamp")
+                    or ""
+                )
+                key = event_id + "|" + evidence
+                if key in seen_resolution:
+                    continue
+                seen_resolution.add(key)
+                resolutions.append(
+                    {
+                        "record_type": "resolution",
+                        "scan_at": stamp,
+                        "event_group_id": event_id,
+                        "final_value": observation.get("value"),
+                        "final_bucket": row.get("matched_outcome"),
+                        "source_status": observation.get("status"),
+                        "source_timestamp": observation.get("source_timestamp"),
+                        "observed_at": observation.get("observed_at"),
+                        "evidence_hash": observation.get("evidence_hash"),
+                        "unit": observation.get("unit"),
+                        "metric": observation.get("aggregation"),
+                    }
+                )
+        path = self.data_dir / "reverse_opportunities.jsonl"
+        if opportunities:
+            append_jsonl_dedup(
+                path,
+                opportunities,
+                key_fn=lambda item: "|".join(
+                    str(item.get(key) or "")
+                    for key in ("event_group_id", "token_id", "evidence_hash", "best_ask")
+                ),
+                known_keys=self._jsonl_key_cache.get(str(path)),
+                key_cache=self._jsonl_key_cache,
+            )
+        if resolutions:
+            append_jsonl_dedup(
+                path,
+                resolutions,
+                key_fn=lambda item: "|".join(
+                    str(item.get(key) or "")
+                    for key in ("event_group_id", "record_type", "evidence_hash")
+                ),
+                known_keys=self._jsonl_key_cache.get(str(path)),
+                key_cache=self._jsonl_key_cache,
+            )
+
     def _persist(self, result: dict[str, Any]) -> None:
         stamp = (result.get("summary") or {}).get("scanned_at") or datetime.now(timezone.utc).isoformat()
         evidence = list(result.pop("source_evidence", []) or [])
@@ -1489,6 +1585,7 @@ class RuntimeService:
             key_cache=self._jsonl_key_cache,
         )
         self._persist_sweep_tail(result)
+        self._persist_reverse(result)
         source_path = self.data_dir / "source_observations.jsonl"
         self._rotate_jsonl(source_path)
         append_jsonl_dedup(

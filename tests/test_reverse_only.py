@@ -220,6 +220,76 @@ class ReverseServiceTests(unittest.TestCase):
         with patch("weather_runtime.env.trading_config", return_value=cfg):
             self.assertEqual(service._auto_place_limit_orders({"rows": []}), [])
 
+    def _live_service(self) -> RuntimeService:
+        return RuntimeService(
+            root=FIXTURES,
+            data_dir=self.data_dir,
+            fixture=None,
+            sync=False,
+            scanner_config=WeatherScannerConfig(reverse_only=True),
+        )
+
+    def test_reverse_log_records_opportunity_and_resolution_once(self) -> None:
+        service = self._live_service()
+        result = {
+            "summary": {"scanned_at": "2026-12-02T10:00:00+00:00"},
+            "rows": [
+                {
+                    "reverse": True,
+                    "status": "opportunity",
+                    "event_group_id": "ev-1",
+                    "market_id": "m-1",
+                    "target_outcome": "30C",
+                    "trade_side": "NO",
+                    "book_token_id": "rev-token",
+                    "forward_token_id": "fwd-token",
+                    "forward_trade_side": "YES",
+                    "forward_reason": "sweep_tail_winner_yes",
+                    "reason": "reverse_sweep_tail_winner_yes",
+                    "source_status": "final",
+                    "economics": {
+                        "best_ask": 0.005,
+                        "execution_price": 0.005,
+                        "execution_shares": 200.0,
+                        "notional_usdc": 1.0,
+                        "ask_depth_usdc": 2.5,
+                        "tick_size": 0.001,
+                    },
+                    "observation": {
+                        "status": "final",
+                        "value": 30.0,
+                        "evidence_hash": "ev-hash-1",
+                        "observed_at": "2026-12-02T09:59:00+00:00",
+                    },
+                    "matched_outcome": "30C",
+                }
+            ],
+        }
+        service._persist_reverse(result)
+        service._persist_reverse(result)  # identical scan must dedupe
+        records = [
+            json.loads(line)
+            for line in (self.data_dir / "reverse_opportunities.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), 2)
+        kinds = {row["record_type"] for row in records}
+        self.assertEqual(kinds, {"opportunity", "resolution"})
+        opp = [row for row in records if row["record_type"] == "opportunity"][0]
+        self.assertEqual(opp["token_id"], "rev-token")
+        self.assertAlmostEqual(opp["notional_usdc"], 1.0)
+        res = [row for row in records if row["record_type"] == "resolution"][0]
+        self.assertEqual(res["final_bucket"], "30C")
+        self.assertEqual(res["final_value"], 30.0)
+
+    def test_cleanup_keeps_reverse_log_but_truncates_candidates(self) -> None:
+        service = self._live_service()
+        (self.data_dir / "candidates.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+        (self.data_dir / "reverse_opportunities.jsonl").write_text('{"b": 2}\n', encoding="utf-8")
+        service._maybe_cleanup_data_dir(force=True)
+        self.assertEqual((self.data_dir / "candidates.jsonl").read_text().strip(), "")
+        self.assertTrue((self.data_dir / "reverse_opportunities.jsonl").read_text().strip())
+
     def test_daily_cap_blocks_after_configured_orders(self) -> None:
         service = self._service()
         service._roll_reverse_counters()
