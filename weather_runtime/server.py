@@ -383,6 +383,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         sweep_tail_loser_max=float(trading["sweep_tail_loser_max"]),
         sweep_tail_min_legs=int(trading["sweep_tail_min_legs"]),
         sweep_tail_extreme_delay_min=float(trading["sweep_tail_extreme_delay_min"]),
+        reverse_only=bool(trading["reverse_only"]),
+        reverse_order_usdc=float(trading["reverse_order_usdc"]),
+        reverse_min_price=float(trading["reverse_min_price"]),
+        reverse_max_price=float(trading["reverse_max_price"]),
+        reverse_min_depth_usdc=float(trading["reverse_min_depth_usdc"]),
         target_shares=max(1.0, float(trading["max_order_usdc"]) * 1000.0),
     )
     live = bool(trading["live_orders"])

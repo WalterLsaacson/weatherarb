@@ -28,7 +28,7 @@ from .markets import (
     weather_markets,
 )
 from .discovery import discover_rules
-from .models import WeatherMarket, as_float, parse_time
+from .models import WeatherMarket, as_float, parse_time, utc_now
 from .diurnal import DIURNAL_REASONS
 from .forecast_gate import assess_forecast_gate
 from .rules import (
@@ -464,6 +464,24 @@ def _diurnal_opportunity_keys(rows: Any) -> set[str]:
     return keys
 
 
+def _fak_filled(record: dict[str, Any]) -> bool:
+    """True when the exchange reports a non-zero match for a FAK order."""
+
+    if str(record.get("status") or "") in {"matched", "filled"}:
+        return True
+    exchange = record.get("exchange")
+    if isinstance(exchange, dict):
+        try:
+            if float(exchange.get("size_matched") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        for trade in exchange.get("trade_ids") or []:
+            if trade:
+                return True
+    return False
+
+
 def _instrument_keys(row: dict[str, Any], token_id: str = "") -> set[str]:
     keys: set[str] = set()
     token = str(token_id or row.get("book_token_id") or row.get("winning_token_id") or row.get("token_id") or "")
@@ -652,13 +670,83 @@ class RuntimeService:
         self._limit_taken_tokens: set[str] = set()
         self._limit_attempted_tokens: set[str] = set()
         self._open_limit_orders: dict[str, dict[str, Any]] = {}
+        # Reverse-only ledger: one position per reverse token, plus the
+        # day/week burn counters that enforce the $50 bankroll rules.
+        self._reverse_taken_tokens: set[str] = set()
+        self._reverse_pending: dict[str, dict[str, Any]] = {}
+        self._reverse_state: dict[str, Any] = {
+            "day": "",
+            "day_orders": 0,
+            "week": "",
+            "week_spend": 0.0,
+            "week_orders": 0,
+            "week_wins": 0,
+        }
         self._data_cleanup_interval_s = _DATA_CLEANUP_INTERVAL_S
         self._last_data_cleanup_at = 0.0
         self._hydrate_last_result()
         self._hydrate_taken()
         self._load_diurnal_seen()
         self._load_sweep_tail_seen()
+        self._load_reverse_state()
         self._maybe_cleanup_data_dir(force=False)
+
+    def _reverse_state_path(self) -> Path:
+        return self.data_dir / "reverse_state.json"
+
+    def _load_reverse_state(self) -> None:
+        stored = load_json(self._reverse_state_path(), default={})
+        if isinstance(stored, dict):
+            for key in self._reverse_state:
+                if key in stored:
+                    self._reverse_state[key] = stored[key]
+            taken = stored.get("taken_tokens")
+            if isinstance(taken, list):
+                self._reverse_taken_tokens.update(str(item) for item in taken if item)
+        self._roll_reverse_counters()
+
+    def _persist_reverse_state(self) -> None:
+        payload = dict(self._reverse_state)
+        payload["taken_tokens"] = sorted(self._reverse_taken_tokens)[-500:]
+        try:
+            write_json_atomic(self._reverse_state_path(), payload)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _reverse_day_key(now: Optional[datetime] = None) -> str:
+        return (now or utc_now()).astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _reverse_week_key(now: Optional[datetime] = None) -> str:
+        iso = (now or utc_now()).astimezone(timezone.utc).isocalendar()
+        return "{}-W{:02d}".format(iso[0], iso[1])
+
+    def _roll_reverse_counters(self) -> None:
+        day = self._reverse_day_key()
+        week = self._reverse_week_key()
+        if self._reverse_state.get("day") != day:
+            self._reverse_state["day"] = day
+            self._reverse_state["day_orders"] = 0
+        if self._reverse_state.get("week") != week:
+            self._reverse_state["week"] = week
+            self._reverse_state["week_spend"] = 0.0
+            self._reverse_state["week_orders"] = 0
+            self._reverse_state["week_wins"] = 0
+
+    def _reverse_budget_available(self, cfg: dict[str, Any]) -> tuple[bool, str]:
+        """Return (allowed, reason) against the daily and weekly limits."""
+
+        self._roll_reverse_counters()
+        daily_cap = int(cfg.get("reverse_daily_order_cap") or 8)
+        weekly_cap = float(cfg.get("reverse_weekly_spend_cap") or 25.0)
+        if int(self._reverse_state.get("day_orders") or 0) >= daily_cap:
+            return False, "reverse_daily_cap"
+        if float(self._reverse_state.get("week_spend") or 0.0) + float(
+            cfg.get("reverse_order_usdc") or 1.0
+        ) > weekly_cap + 1e-9:
+            return False, "reverse_weekly_cap"
+        return True, ""
 
     def _diurnal_seen_path(self) -> Path:
         return self.data_dir / "diurnal_seen.json"
@@ -1538,7 +1626,11 @@ class RuntimeService:
                 if _stopped():
                     return
                 try:
-                    exits = self.dynamic_exit.run_once()
+                    exits = (
+                        []
+                        if self._reverse_mode()
+                        else self.dynamic_exit.run_once()
+                    )
                     if _stopped():
                         return
                     cancels = self._auto_cancel_stale_limit_orders(payload)
@@ -1547,8 +1639,11 @@ class RuntimeService:
                     takes = self._auto_take_opportunities(payload)
                     if _stopped():
                         return
+                    topups = self._retry_reverse_pending()
+                    if _stopped():
+                        return
                     limits = self._auto_place_limit_orders(payload)
-                    if takes or limits or cancels or exits:
+                    if takes or topups or limits or cancels or exits:
                         self._publish("health_update", self.status())
                 except Exception as exc:  # noqa: BLE001
                     with self.lock:
@@ -1749,6 +1844,14 @@ class RuntimeService:
         status["sweep_tail_taken_tokens"] = len(self._sweep_tail_taken_tokens)
         status["limit_taken_tokens"] = len(self._limit_taken_tokens)
         status["open_limit_orders"] = len(self._open_limit_orders)
+        self._roll_reverse_counters()
+        status["reverse_taken_tokens"] = len(self._reverse_taken_tokens)
+        status["reverse_pending"] = len(self._reverse_pending)
+        status["reverse_day"] = self._reverse_state.get("day")
+        status["reverse_day_orders"] = int(self._reverse_state.get("day_orders") or 0)
+        status["reverse_week"] = self._reverse_state.get("week")
+        status["reverse_week_orders"] = int(self._reverse_state.get("week_orders") or 0)
+        status["reverse_week_spend"] = float(self._reverse_state.get("week_spend") or 0.0)
         return status
 
     def _check_forecast_gate(
@@ -1827,6 +1930,7 @@ class RuntimeService:
         cfg = trading_config()
         live_orders = bool(cfg.get("live_orders"))
         sweep_tail_live = bool(cfg.get("live_orders")) and bool(cfg.get("sweep_tail_orders"))
+        reverse_live = bool(cfg.get("live_orders")) and bool(cfg.get("reverse_orders"))
         diurnal_live = _diurnal_side_enabled(cfg, {"trade_side": "YES"}) or _diurnal_side_enabled(
             cfg, {"trade_side": "NO"}
         )
@@ -1834,6 +1938,59 @@ class RuntimeService:
             return []
         takes: list[dict[str, Any]] = []
         seen: set[str] = set()
+        # Reverse tickets are ranked cheapest-first so the daily quota buys the
+        # highest-multiple names instead of whichever event sorts first.
+        reverse_rows: list[dict[str, Any]] = []
+        for candidate in result.get("rows") or []:
+            if not isinstance(candidate, dict) or candidate.get("status") != "opportunity":
+                continue
+            if not (
+                candidate.get("reverse")
+                or str(candidate.get("reason") or "").startswith("reverse_")
+            ):
+                continue
+            economics = candidate.get("economics") if isinstance(candidate.get("economics"), dict) else {}
+            reverse_rows.append(
+                (float(as_float(economics.get("execution_price")) or 1e9), str(candidate.get("event_group_id") or ""), candidate)
+            )
+        reverse_rows.sort(key=lambda item: (item[0], item[1]))
+        for _price, _event, row in reverse_rows:
+            token_id = str(row.get("book_token_id") or row.get("winning_token_id") or "")
+            if not token_id or token_id in seen:
+                continue
+            if not reverse_live:
+                break
+            keys = _instrument_keys(row, token_id)
+            if keys & self._reverse_taken_tokens:
+                continue
+            allowed, blocked_reason = self._reverse_budget_available(cfg)
+            if not allowed:
+                break
+            seen.add(token_id)
+            print(
+                "LIVE reverse-take {} {} {} @ {}".format(
+                    row.get("event_group_id"),
+                    row.get("target_outcome"),
+                    row.get("trade_side"),
+                    (row.get("economics") or {}).get("execution_price"),
+                ),
+                flush=True,
+            )
+            taken = self.take_opportunity(
+                event_group_id=str(row.get("event_group_id") or ""),
+                target_outcome=str(row.get("target_outcome") or ""),
+                live=True,
+                require_locked_no=False,
+                token_ledger="reverse",
+            )
+            if taken.get("ok"):
+                with self.lock:
+                    self._reverse_taken_tokens.update(keys)
+                self._reverse_pending.pop(token_id, None)
+                self._persist_reverse_state()
+            else:
+                self._remember_reverse_pending(row, token_id, taken)
+            takes.append(taken)
         for row in result.get("rows") or []:
             if not isinstance(row, dict) or row.get("status") != "opportunity":
                 continue
@@ -1844,6 +2001,8 @@ class RuntimeService:
             if not token_id:
                 continue
             reason = str(row.get("reason") or "")
+            if row.get("reverse") or reason.startswith("reverse_"):
+                continue
             diurnal = reason in DIURNAL_REASONS
             sweep_tail = reason in SWEEP_TAIL_REASONS
             if sweep_tail and is_regime_change_snapshot(row.get("diurnal")):
@@ -1898,6 +2057,100 @@ class RuntimeService:
             takes.append(taken)
         return takes
 
+    def _reverse_mode(self) -> bool:
+        from .env import trading_config
+
+        try:
+            return bool(trading_config().get("reverse_only"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _remember_reverse_pending(
+        self, row: dict[str, Any], token_id: str, taken: dict[str, Any]
+    ) -> None:
+        """Keep an unfilled reverse ticket alive for the top-up window."""
+
+        now = time.monotonic()
+        error = str(taken.get("error") or "")
+        if error in {
+            "already_taken",
+            "market_not_tradable",
+            "invalid_market",
+            "gamma_refresh_failed",
+            "reverse_ask_out_of_band",
+            "reverse_daily_cap",
+            "reverse_weekly_cap",
+        }:
+            self._reverse_pending.pop(token_id, None)
+            return
+        info = self._reverse_pending.get(token_id)
+        if info is None:
+            info = {
+                "first_at": now,
+                "attempts": 0,
+                "row": copy.deepcopy(row),
+            }
+            self._reverse_pending[token_id] = info
+        info["last_attempt"] = now
+        info["last_error"] = error
+        info["attempts"] = int(info.get("attempts") or 0) + 1
+
+    def _retry_reverse_pending(self) -> list[dict[str, Any]]:
+        """Top-up window: retry an unfilled reverse ticket every N seconds."""
+
+        from .env import trading_config
+
+        cfg = trading_config()
+        if not (cfg.get("live_orders") and cfg.get("reverse_orders")):
+            return []
+        if self.fixture or not self._reverse_pending:
+            return []
+        window = float(cfg.get("reverse_retry_window_s") or 300.0)
+        interval = float(cfg.get("reverse_retry_interval_s") or 60.0)
+        now = time.monotonic()
+        results: list[dict[str, Any]] = []
+        for token_id, info in list(self._reverse_pending.items()):
+            age = now - float(info.get("first_at") or now)
+            if age > window or token_id in self._reverse_taken_tokens:
+                self._reverse_pending.pop(token_id, None)
+                continue
+            if now - float(info.get("last_attempt") or 0.0) < interval:
+                continue
+            allowed, blocked = self._reverse_budget_available(cfg)
+            if not allowed:
+                if blocked in {"reverse_daily_cap", "reverse_weekly_cap"}:
+                    continue
+            row = info.get("row") if isinstance(info.get("row"), dict) else {}
+            event_id = str(row.get("event_group_id") or "")
+            outcome = str(row.get("target_outcome") or "")
+            if not event_id:
+                self._reverse_pending.pop(token_id, None)
+                continue
+            print(
+                "LIVE reverse-topup {} {} attempt={}".format(
+                    event_id, outcome, int(info.get("attempts") or 0) + 1
+                ),
+                flush=True,
+            )
+            taken = self.take_opportunity(
+                event_group_id=event_id,
+                target_outcome=outcome,
+                live=True,
+                require_locked_no=False,
+                token_ledger="reverse",
+            )
+            if taken.get("ok"):
+                with self.lock:
+                    self._reverse_taken_tokens.update(_instrument_keys(row, token_id))
+                self._reverse_pending.pop(token_id, None)
+                self._persist_reverse_state()
+            else:
+                info["last_attempt"] = now
+                info["attempts"] = int(info.get("attempts") or 0) + 1
+                info["last_error"] = str(taken.get("error") or "")
+            results.append(taken)
+        return results
+
     def _auto_place_limit_orders(self, result: dict[str, Any]) -> list[dict[str, Any]]:
         """GTC buy at the tick's limit price, sized by min(balance, LIMIT_ORDER_USDC)."""
 
@@ -1914,6 +2167,9 @@ class RuntimeService:
 
         cfg = trading_config()
         if not cfg.get("limit_orders") or self.fixture:
+            return []
+        if cfg.get("reverse_only"):
+            # Reverse mode is FAK-only; resting GTCs would re-open the forward book.
             return []
         base_price = float(cfg["limit_order_price"])
         price_001 = float(cfg["limit_order_price_001"])
@@ -2337,11 +2593,15 @@ class RuntimeService:
         if not token_id:
             return {"ok": False, "error": "missing_token", "row": _slim_row(row)}
         row_reason = str(row.get("reason") or "")
+        reverse_ledger = token_ledger == "reverse" or bool(row.get("reverse"))
         sweep_tail_row = (
-            row_reason in SWEEP_TAIL_REASONS
-            or str(row.get("match_reason") or "") in SWEEP_TAIL_REASONS
-            or isinstance(row.get("sweep_tail"), dict)
-            or token_ledger == "sweep_tail"
+            not reverse_ledger
+            and (
+                row_reason in SWEEP_TAIL_REASONS
+                or str(row.get("match_reason") or "") in SWEEP_TAIL_REASONS
+                or isinstance(row.get("sweep_tail"), dict)
+                or token_ledger == "sweep_tail"
+            )
         )
         if sweep_tail_row and is_regime_change_snapshot(row.get("diurnal")):
             return {
@@ -2349,21 +2609,25 @@ class RuntimeService:
                 "error": "sweep_tail_regime_change",
                 "row": _slim_row(row),
             }
-        diurnal_ledger = token_ledger == "diurnal" or (
-            token_ledger == "finality" and row_reason in DIURNAL_REASONS
+        diurnal_ledger = (not reverse_ledger) and (
+            token_ledger == "diurnal"
+            or (token_ledger == "finality" and row_reason in DIURNAL_REASONS)
         )
-        sweep_tail_ledger = token_ledger == "sweep_tail" or (
-            token_ledger == "finality" and row_reason in SWEEP_TAIL_REASONS
+        sweep_tail_ledger = (not reverse_ledger) and (
+            token_ledger == "sweep_tail"
+            or (token_ledger == "finality" and row_reason in SWEEP_TAIL_REASONS)
         )
-        if sweep_tail_ledger:
+        if sweep_tail_ledger or reverse_ledger:
             require_locked_no = False
-        if diurnal_ledger:
+        if reverse_ledger:
+            own_tokens = self._reverse_taken_tokens
+        elif diurnal_ledger:
             own_tokens = self._diurnal_taken_tokens
         elif sweep_tail_ledger:
             own_tokens = self._sweep_tail_taken_tokens
         else:
             own_tokens = self._taken_tokens
-        if diurnal_ledger or sweep_tail_ledger:
+        if diurnal_ledger or sweep_tail_ledger or reverse_ledger:
             blocked_tokens = own_tokens
         else:
             blocked_tokens = self._taken_tokens | self._limit_taken_tokens
@@ -2400,7 +2664,9 @@ class RuntimeService:
                     "error": "market_not_tradable",
                     "market_id": market.market_id,
                 }
-        if diurnal_ledger:
+        if reverse_ledger:
+            order_budget = float(cfg["reverse_order_usdc"])
+        elif diurnal_ledger:
             order_budget = float(cfg["diurnal_order_usdc"])
         elif sweep_tail_ledger:
             order_budget = float(cfg["sweep_tail_order_usdc"])
@@ -2495,15 +2761,14 @@ class RuntimeService:
                 error = "insufficient_balance"
             return {"ok": False, "error": error, "price": price, "size": size, "budget_usdc": order_budget}
         if min_order > 0 and size + 1e-12 < min_order:
-            cap = float(
-                cfg["diurnal_order_usdc"]
-                if diurnal_ledger
-                else (
-                    cfg["sweep_tail_order_usdc"]
-                    if sweep_tail_ledger
-                    else cfg["max_order_usdc"]
-                )
-            )
+            if reverse_ledger:
+                cap = float(cfg["reverse_order_usdc"])
+            elif diurnal_ledger:
+                cap = float(cfg["diurnal_order_usdc"])
+            elif sweep_tail_ledger:
+                cap = float(cfg["sweep_tail_order_usdc"])
+            else:
+                cap = float(cfg["max_order_usdc"])
             below_balance = live and order_budget + 1e-9 < cap
             return {
                 "ok": False,
@@ -2513,7 +2778,10 @@ class RuntimeService:
                 "min_order_size": min_order,
                 "price": price,
             }
-        if order_side == "BUY":
+        if order_side == "BUY" and not reverse_ledger:
+            # The forecast gate proves the observation already decides the
+            # outcome. Reverse mode deliberately bets on that being wrong, so
+            # applying the forward gate here would block every ticket.
             gate = self._check_forecast_gate(
                 row, cfg, order_type="FAK", price=price, size=size
             )
@@ -2548,7 +2816,11 @@ class RuntimeService:
         }
         if live:
             side = str(row.get("trade_side") or "").upper()
-            if diurnal_ledger:
+            if reverse_ledger:
+                live_allowed = bool(cfg.get("reverse_orders"))
+                disabled = "reverse_orders_disabled"
+                hint = "Set REVERSE_ORDERS=true in .env, then pass --live"
+            elif diurnal_ledger:
                 live_allowed = _diurnal_side_enabled(cfg, row)
                 if side == "NO":
                     disabled = "diurnal_no_orders_disabled"
@@ -2581,7 +2853,7 @@ class RuntimeService:
             with self.lock:
                 fill_keys = _instrument_keys(row, token_id)
                 if fill_keys & own_tokens or (
-                    not (diurnal_ledger or sweep_tail_ledger)
+                    not (diurnal_ledger or sweep_tail_ledger or reverse_ledger)
                     and fill_keys & self._limit_taken_tokens
                 ):
                     return {
@@ -2621,6 +2893,33 @@ class RuntimeService:
                 record["error"] = str(exc)
                 append_jsonl(self.data_dir / "orders.jsonl", [record])
                 return {"ok": False, "error": str(exc), "order": record}
+            if reverse_ledger and not _fak_filled(record):
+                # FAK came back empty: release the token so the 1-5 minute
+                # top-up window can retry, and do not count it against the caps.
+                with self.lock:
+                    own_tokens.difference_update(fill_keys)
+                record["status"] = "unfilled"
+                append_jsonl(self.data_dir / "orders.jsonl", [record])
+                return {
+                    "ok": False,
+                    "error": "reverse_no_fill",
+                    "order": record,
+                    "trading": self.trading_status(),
+                }
+            if reverse_ledger:
+                self._roll_reverse_counters()
+                self._reverse_state["day_orders"] = int(
+                    self._reverse_state.get("day_orders") or 0
+                ) + 1
+                self._reverse_state["week_orders"] = int(
+                    self._reverse_state.get("week_orders") or 0
+                ) + 1
+                self._reverse_state["week_spend"] = round(
+                    float(self._reverse_state.get("week_spend") or 0.0)
+                    + float(record.get("notional_usdc") or order_budget),
+                    6,
+                )
+                self._persist_reverse_state()
             with self.lock:
                 summary = self.last_result.setdefault("summary", {})
                 summary["live_orders_submitted"] = int(summary.get("live_orders_submitted") or 0) + 1

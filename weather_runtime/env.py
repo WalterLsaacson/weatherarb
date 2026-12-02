@@ -88,6 +88,38 @@ def trading_config() -> dict[str, Any]:
         "sweep_tail_extreme_delay_min": float(
             as_float(os.environ.get("SWEEP_TAIL_EXTREME_DELAY_MIN"), 20.0) or 20.0
         ),
+        # --- Reverse-only mode -------------------------------------------------
+        # Flip every queued BUY to the opposite outcome token and size it in
+        # fixed USDC. See DEPLOY.md / tests/test_reverse_only.py.
+        "reverse_only": bool(as_bool(os.environ.get("REVERSE_ONLY"), False)),
+        "reverse_orders": bool(as_bool(os.environ.get("REVERSE_ORDERS"), False)),
+        "reverse_order_usdc": float(
+            as_float(os.environ.get("REVERSE_ORDER_USDC"), 1.0) or 1.0
+        ),
+        "reverse_min_price": float(
+            as_float(os.environ.get("REVERSE_MIN_PRICE"), 0.001) or 0.001
+        ),
+        "reverse_max_price": float(
+            as_float(os.environ.get("REVERSE_MAX_PRICE"), 0.05) or 0.05
+        ),
+        "reverse_min_depth_usdc": float(
+            as_float(os.environ.get("REVERSE_MIN_DEPTH_USDC"), 0.20) or 0.20
+        ),
+        "reverse_daily_order_cap": int(
+            as_float(os.environ.get("REVERSE_DAILY_ORDER_CAP"), 8.0) or 8.0
+        ),
+        "reverse_weekly_spend_cap": float(
+            as_float(os.environ.get("REVERSE_WEEKLY_SPEND_CAP"), 25.0) or 25.0
+        ),
+        "reverse_retry_window_s": float(
+            as_float(os.environ.get("REVERSE_RETRY_WINDOW_S"), 300.0) or 300.0
+        ),
+        "reverse_retry_interval_s": float(
+            as_float(os.environ.get("REVERSE_RETRY_INTERVAL_S"), 60.0) or 60.0
+        ),
+        "reverse_bankroll_usdc": float(
+            as_float(os.environ.get("REVERSE_BANKROLL_USDC"), 50.0) or 50.0
+        ),
         "max_order_usdc": float(as_float(os.environ.get("MAX_ORDER_USDC"), 5.0) or 5.0),
         "min_net_edge": float(as_float(os.environ.get("MIN_NET_EDGE"), 0.0075) or 0.0075),
         "max_ask": float(as_float(os.environ.get("MAX_ASK"), 0.995) or 0.995),
@@ -136,6 +168,17 @@ def public_trading_status() -> dict[str, Any]:
         "sweep_tail_loser_max": cfg["sweep_tail_loser_max"],
         "sweep_tail_min_legs": cfg["sweep_tail_min_legs"],
         "sweep_tail_extreme_delay_min": cfg["sweep_tail_extreme_delay_min"],
+        "reverse_only": cfg["reverse_only"],
+        "reverse_orders": cfg["reverse_orders"],
+        "reverse_order_usdc": cfg["reverse_order_usdc"],
+        "reverse_min_price": cfg["reverse_min_price"],
+        "reverse_max_price": cfg["reverse_max_price"],
+        "reverse_min_depth_usdc": cfg["reverse_min_depth_usdc"],
+        "reverse_daily_order_cap": cfg["reverse_daily_order_cap"],
+        "reverse_weekly_spend_cap": cfg["reverse_weekly_spend_cap"],
+        "reverse_retry_window_s": cfg["reverse_retry_window_s"],
+        "reverse_retry_interval_s": cfg["reverse_retry_interval_s"],
+        "reverse_bankroll_usdc": cfg["reverse_bankroll_usdc"],
         "has_private_key": cfg["has_private_key"],
         "has_api_creds": cfg["has_api_creds"],
         "has_funder": bool(cfg["funder"]),
@@ -159,3 +202,4 @@ def public_trading_status() -> dict[str, Any]:
         "exit_max_orders_per_cycle": cfg["exit_max_orders_per_cycle"],
         "exit_unavailable_retry_s": cfg["exit_unavailable_retry_s"],
     }
+

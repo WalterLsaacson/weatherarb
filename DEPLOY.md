@@ -527,3 +527,80 @@ sudo systemctl restart weatherarb
 ```
 
 命令行变量优先级高于 `.env`，冒烟时传入的 `LIVE_ORDERS=false` 只对当次进程生效。
+
+## 15. Reverse-only 模式（分支 `reverse-only`）
+
+只做反向：沿用现有信号与进场时刻（sweep tail / 终值 / 日内不可能桶），
+但把每一次正向 BUY 翻转到对手方 token，按固定 USDC 买入。FAK only。
+
+### 15.1 为什么
+
+回测（2026-09-06 ~ 12-02，474 条 ≥0.95 正向腿）：
+
+- 正向在 0.995 的隐含失败率是 0.5%，实际失败率 1.6%（收紧后）~4.4%（收紧前）
+- 反向真实成交价中位 0.9 美分（不是 0.5），盈亏平衡点因此是 0.9%
+- 近期（11-07 后）按「信号时刻有真实反向报价」筛选：5.1 笔/天、失败率 4.46%、
+  周中位 +$92、73.5% 的周为正、最差 10% 的周 −$19
+
+### 15.2 开关与参数
+
+```bash
+REVERSE_ONLY=true          # 翻转所有 BUY 到对手方（关掉正向）
+REVERSE_ORDERS=true        # 独立实盘门，必须与 LIVE_ORDERS=true 同时开
+REVERSE_ORDER_USDC=1       # 每笔固定预算，不按股数
+REVERSE_MIN_PRICE=0.001    # tick 地板；0.001 的「不可能桶反向」是赔率最高的一类
+REVERSE_MAX_PRICE=0.05     # 数据推导上限：>5c 后新增票不再划算
+REVERSE_MIN_DEPTH_USDC=0.20
+REVERSE_DAILY_ORDER_CAP=8
+REVERSE_WEEKLY_SPEND_CAP=25   # 等同于 -$25 周止损（每张未中的票就是 $1 亏损）
+REVERSE_RETRY_WINDOW_S=300    # 信号后 1-5 分钟补单窗口
+REVERSE_RETRY_INTERVAL_S=60
+REVERSE_BANKROLL_USDC=50
+```
+
+`REVERSE_ONLY=true` 时自动禁用 GTC 限价单与动态退出；预测门（forecast gate）
+对反向不适用，已显式跳过。
+
+### 15.3 下单规则
+
+1. 扫描器把每个 BUY 信号翻到对手方 token，reason 变成 `reverse_*`
+2. 价格门：`0.001 <= best_ask <= 0.05`
+3. 深度门：`best_ask` 及以内累计深度 ≥ `REVERSE_MIN_DEPTH_USDC`
+4. 预算门：按预算逐档吃单，`notional <= REVERSE_ORDER_USDC`（不会因为多档
+   盘口把 $1 放大成 $6）
+5. 同一轮候选按反向价从低到高排序，日额度优先给最便宜的票
+6. 每个 token 只建一次仓；FAK 未成交则释放，并在 5 分钟内每 60 秒重试
+7. 日/周额度写 `data/pm-weather-live/reverse_state.json`，重启不丢
+
+### 15.4 上线步骤
+
+```bash
+sudo systemctl stop weatherarb
+cd /opt/weatherarb
+git checkout reverse-only
+.venv/bin/python -m unittest discover -s tests      # 全绿再继续
+# 先只开扫描（观察 3-5 天）：
+#   REVERSE_ONLY=true, REVERSE_ORDERS=false, LIVE_ORDERS=false
+sudo systemctl start weatherarb
+# 看板 /api/candidates 与 candidates.jsonl 里确认 reason=reverse_* 的报价与深度
+# 观察期结束后再打开 REVERSE_ORDERS=true + LIVE_ORDERS=true
+sudo systemctl restart weatherarb
+```
+
+### 15.5 回滚
+
+```bash
+sudo systemctl stop weatherarb
+cd /opt/weatherarb
+git checkout main && git pull --ff-only
+sudo systemctl start weatherarb
+```
+
+`reverse_state.json` 保留不影响 main；删掉即可重置日/周计数。
+
+### 15.6 上线后必须核对的两件事
+
+1. **成交价分布**：实盘反向成交价是否仍在 0.1-3 美分。若显著抬高，说明
+   自己撤掉正向买盘后对手方报价变贵了，需要重新标定 `REVERSE_MAX_PRICE`。
+2. **命中率**：至少跑满 40-60 笔再判断。4.46% 的 95% 置信区间是 1.9%-10%，
+   20 笔以内的结果没有统计意义。

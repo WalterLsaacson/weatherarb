@@ -40,6 +40,17 @@ SWEEP_TAIL_WINNER_YES = "sweep_tail_winner_yes"
 SWEEP_TAIL_LOSER_NO = "sweep_tail_loser_no"
 SWEEP_TAIL_REASONS = frozenset({SWEEP_TAIL_WINNER_YES, SWEEP_TAIL_LOSER_NO})
 
+# Reverse-only mode: every forward BUY is flipped to the opposite outcome
+# token. "reverse_" prefix keeps the forward reason visible in logs while
+# letting the service route the order through the reverse ledger.
+REVERSE_REASON_PREFIX = "reverse_"
+REVERSE_TAIL_WINNER_NO = "reverse_sweep_tail_winner_yes"
+REVERSE_TAIL_LOSER_YES = "reverse_sweep_tail_loser_no"
+
+
+def _is_reverse_reason(reason: Any) -> bool:
+    return str(reason or "").startswith(REVERSE_REASON_PREFIX)
+
 
 def _iso(value: Optional[datetime] = None) -> str:
     return (value or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
@@ -111,6 +122,16 @@ _OPPORTUNITY_REASONS = {
     DIURNAL_MIN_LOSER_NO,
     SWEEP_TAIL_WINNER_YES,
     SWEEP_TAIL_LOSER_NO,
+    REVERSE_TAIL_WINNER_NO,
+    REVERSE_TAIL_LOSER_YES,
+    "reverse_intraday_impossible_no",
+    "reverse_provisional_loser_no",
+    "reverse_source_final_loser_no",
+    "reverse_source_final_winner_yes",
+    "reverse_diurnal_max_winner_yes",
+    "reverse_diurnal_min_winner_yes",
+    "reverse_diurnal_max_loser_no",
+    "reverse_diurnal_min_loser_no",
 }
 
 
@@ -174,6 +195,11 @@ class WeatherScannerConfig:
     sweep_tail_loser_max: float = 0.01
     sweep_tail_min_legs: int = 3
     sweep_tail_extreme_delay_min: float = 20.0
+    reverse_only: bool = False
+    reverse_order_usdc: float = 1.0
+    reverse_min_price: float = 0.001
+    reverse_max_price: float = 0.05
+    reverse_min_depth_usdc: float = 0.20
     require_manual_approval: bool = True
     require_explicit_fee: bool = True
     require_market_constraints: bool = True
@@ -223,7 +249,21 @@ class WeatherScanner:
         order_side: str = "BUY",
         enqueue_token: bool = True,
     ) -> None:
-        trade_token = _yes_token(market) if trade_side == "YES" else _no_token(market)
+        order_side_upper = str(order_side or "BUY").upper()
+        forward_side = str(trade_side or "").upper()
+        forward_token = _yes_token(market) if forward_side == "YES" else _no_token(market)
+        # Reverse-only mode trades the complement: the winner-Yes signal becomes
+        # a bid on that bucket's No, and a loser-No signal becomes a bid on that
+        # bucket's Yes. Selling is never part of the reverse book.
+        reverse = bool(self.config.reverse_only) and order_side_upper == "BUY"
+        if self.config.reverse_only and order_side_upper == "SELL":
+            return
+        trade_token = forward_token
+        trade_reason = str(reason or "")
+        if reverse:
+            trade_token = _no_token(market) if forward_side == "YES" else _yes_token(market)
+            trade_side = "NO" if forward_side == "YES" else "YES"
+            trade_reason = REVERSE_REASON_PREFIX + str(reason or "")
         base.update(
             {
                 "matched_bucket": bucket.to_dict(),
@@ -231,19 +271,30 @@ class WeatherScanner:
                 "rule_status": "matched" if is_target else "not_target",
                 "source_status": source_status,
                 "trade_side": trade_side,
-                "order_side": str(order_side or "BUY").upper(),
+                "order_side": order_side_upper,
                 "winning_side": trade_side,
                 "winning_token_id": trade_token,
                 "book_token_id": trade_token,
-                "match_reason": reason,
+                "match_reason": trade_reason,
                 "lifecycle": {"state": "RULE_MATCHED", "history": list(history)},
             }
         )
+        if reverse:
+            base.update(
+                {
+                    "reverse": True,
+                    "forward_trade_side": forward_side,
+                    "forward_token_id": forward_token,
+                    "forward_reason": str(reason or ""),
+                }
+            )
         if not trade_token:
             base.update(
                 {
                     "status": "no_trade",
-                    "reason": "missing_yes_token" if is_target else "missing_no_token",
+                    "reason": "missing_reverse_token" if reverse else (
+                        "missing_yes_token" if is_target else "missing_no_token"
+                    ),
                 }
             )
             rows.append(base)
@@ -257,7 +308,7 @@ class WeatherScanner:
             rows.append(base)
             return
         base["status"] = "rule_matched"
-        base["reason"] = reason
+        base["reason"] = trade_reason
         rows.append(base)
 
     def _yesterday_series(
@@ -685,7 +736,132 @@ class WeatherScanner:
         if order_side == "SELL":
             self._evaluate_sell_row(row, book, market, book_age)
             return
+        if row.get("reverse"):
+            self._evaluate_reverse_row(row, book, market, book_age)
+            return
         self._evaluate_buy_row(row, book, market, book_age)
+
+    def _evaluate_reverse_row(
+        self,
+        row: dict[str, Any],
+        book: Book,
+        market: WeatherMarket,
+        book_age: float,
+    ) -> None:
+        """Price a fixed-USDC buy of the complement token.
+
+        Reverse economics are not ``1 - price``: the ticket is cheap and only
+        pays when the forward signal is wrong. The gates are therefore a price
+        band plus a liquidity floor, not ``min_net_edge``.
+        """
+
+        max_price = float(self.config.reverse_max_price)
+        min_price = float(self.config.reverse_min_price)
+        budget = float(self.config.reverse_order_usdc)
+        if book.book_missing or book.best_ask is None:
+            row.update({"status": "no_trade", "reason": "reverse_book_missing"})
+            return
+        best_ask = float(book.best_ask)
+        if best_ask <= 0.0:
+            row.update({"status": "no_trade", "reason": "reverse_invalid_ask"})
+            return
+        if best_ask < min_price or best_ask > max_price:
+            row.update(
+                {
+                    "status": "no_trade",
+                    "reason": "reverse_ask_out_of_band",
+                    "economics": {
+                        "best_ask": best_ask,
+                        "reverse_min_price": min_price,
+                        "reverse_max_price": max_price,
+                    },
+                }
+            )
+            return
+        tick = book.tick_size or market.tick_size
+        min_order_size = book.min_order_size or market.min_order_size
+        if self.config.require_market_constraints and (
+            tick is None or tick <= 0 or min_order_size is None or min_order_size <= 0
+        ):
+            row.update({"status": "no_trade", "reason": "market_constraints_missing"})
+            return
+        depth_shares = ask_depth(book, max_price=max_price)
+        depth_usdc = depth_shares * best_ask
+        if depth_usdc < float(self.config.reverse_min_depth_usdc):
+            row.update(
+                {
+                    "status": "no_trade",
+                    "reason": "reverse_no_liquidity",
+                    "economics": {
+                        "best_ask": best_ask,
+                        "ask_depth_at_limit": depth_shares,
+                        "ask_depth_usdc": depth_usdc,
+                        "reverse_min_depth_usdc": float(self.config.reverse_min_depth_usdc),
+                    },
+                }
+            )
+            return
+        target = min(budget / best_ask, depth_shares)
+        floor = max(float(self.config.min_order_shares), float(min_order_size or 0.0))
+        if target < floor:
+            row.update(
+                {
+                    "status": "no_trade",
+                    "reason": "reverse_below_min_order",
+                    "economics": {
+                        "best_ask": best_ask,
+                        "target_shares": target,
+                        "min_order_size": min_order_size,
+                    },
+                }
+            )
+            return
+        # Walk the ask ladder by *budget*, not by share count: a 2c best ask
+        # followed by 4c levels must not turn a $1 ticket into a $6 ticket.
+        remaining = budget
+        shares = 0.0
+        cost = 0.0
+        worst_price = None
+        for level in book.asks:
+            level_price = float(level["price"])
+            if level_price > max_price + 1e-12:
+                break
+            take = min(float(level["size"]), remaining / level_price)
+            if take <= 0:
+                continue
+            shares += take
+            cost += take * level_price
+            remaining -= take * level_price
+            worst_price = level_price
+            if remaining <= 1e-9:
+                break
+        if shares <= 0.0:
+            row.update({"status": "no_trade", "reason": "reverse_no_fill"})
+            return
+        execution_price = cost / shares if shares else 0.0
+        row["economics"] = {
+            "best_ask": best_ask,
+            "best_bid": book.best_bid,
+            "execution_price": execution_price,
+            "execution_shares": shares,
+            "worst_price": worst_price,
+            "slippage": max(0.0, execution_price - best_ask),
+            "ask_depth_at_limit": depth_shares,
+            "ask_depth_usdc": depth_usdc,
+            "tick_size": tick,
+            "min_order_size": min_order_size,
+            "budget_usdc": budget,
+            "notional_usdc": execution_price * shares,
+            "reverse": True,
+            "reverse_max_price": max_price,
+            "reverse_min_depth_usdc": float(self.config.reverse_min_depth_usdc),
+            "trade_side": row.get("trade_side") or "NO",
+            "order_side": "BUY",
+            "book_age_s": book_age,
+            "forward_price": row.get("forward_price"),
+            "forward_reason": row.get("forward_reason"),
+        }
+        self._mark_opportunity(row)
 
     def _mark_opportunity(self, row: dict[str, Any]) -> None:
         match_reason = str(row.get("reason") or "")
@@ -711,6 +887,8 @@ class WeatherScanner:
     def _buy_notional_cap(self, row: dict[str, Any]) -> float:
         """Strategy-specific notional caps, with MAX_ORDER_USDC as the fallback."""
 
+        if row.get("reverse"):
+            return float(self.config.reverse_order_usdc)
         if _is_sweep_tail_reason(row.get("reason")):
             return float(self.config.sweep_tail_order_usdc)
         if _is_diurnal_reason(row.get("reason")):
@@ -1767,3 +1945,4 @@ def _status_counts(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
         key = str(row.get("status") or "unknown")
         result[key] = result.get(key, 0) + 1
     return result
+
