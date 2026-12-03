@@ -604,3 +604,42 @@ sudo systemctl start weatherarb
    自己撤掉正向买盘后对手方报价变贵了，需要重新标定 `REVERSE_MAX_PRICE`。
 2. **命中率**：至少跑满 40-60 笔再判断。4.46% 的 95% 置信区间是 1.9%-10%，
    20 笔以内的结果没有统计意义。
+
+### 15.7 Reverse entry drops the forward correctness gates
+
+The forward edge was purchased with time: wait for the daily extreme window
+(+20 min), block on weather-regime changes, and only trust a source that has
+reached `final`. Those gates are what took the forward miss rate from 4.4%
+to 1.5%. Reverse mode removes them on purpose:
+
+| gate | forward | reverse |
+|---|---|---|
+| extreme window + 20 min wait | required | **removed** — enter on the first scan the leader clears `REVERSE_LEADER_MIN` |
+| weather regime change | blocks | **ignored** |
+| source must be final/provisional | required for winner path | **intraday allowed** |
+| forecast gate | required | bypassed for reverse rows |
+| leader threshold | `SWEEP_TAIL_LEADER_MIN=0.99` | `REVERSE_LEADER_MIN=0.995` |
+
+Evidence (58 resolved events, hourly books):
+
+- market calibration at the leader price: 0.995+ is wrong 1.01% vs 0.13%
+  implied (7.8x), while 0.95-0.98 is only 0.5x
+- same 19 events: entering at the *first* 0.995 crossing fails 1/19, entering
+  at the *last* crossing fails 0/19; the reverse ticket costs 0.25c vs 0.05c
+- so removing the wait raises the forward miss rate without materially raising
+  the reverse cost
+
+Full-buy condition set after the change:
+
+```
+reason   in {reverse_sweep_tail_*, reverse_intraday_impossible_no,
+             reverse_provisional_*, reverse_source_final_*}
+          (diurnal stays excluded while DIURNAL_* is false)
+price    0.001 <= ask <= 0.05
+depth    ask depth within the band >= REVERSE_MIN_DEPTH_USDC
+size     REVERSE_ORDER_USDC per ticket, one position per (event, token)
+entry    first scan the signal appears; no post-signal wait
+```
+
+Absolute miss rates measured on a sample seeded with known failures are biased
+up; the unbiased sweep baseline over 205 executed events is 3/205 = 1.46%.

@@ -388,6 +388,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         reverse_min_price=float(trading["reverse_min_price"]),
         reverse_max_price=float(trading["reverse_max_price"]),
         reverse_min_depth_usdc=float(trading["reverse_min_depth_usdc"]),
+        reverse_leader_min=float(trading["reverse_leader_min"]),
+        reverse_allow_intraday=bool(trading["reverse_allow_intraday"]),
+        reverse_ignore_regime=bool(trading["reverse_ignore_regime"]),
+        reverse_ignore_extreme_delay=bool(trading["reverse_ignore_extreme_delay"]),
         target_shares=max(1.0, float(trading["max_order_usdc"]) * 1000.0),
     )
     live = bool(trading["live_orders"])

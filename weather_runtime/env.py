@@ -120,6 +120,20 @@ def trading_config() -> dict[str, Any]:
         "reverse_bankroll_usdc": float(
             as_float(os.environ.get("REVERSE_BANKROLL_USDC"), 50.0) or 50.0
         ),
+        # Gate removals: reverse entry deliberately drops the forward
+        # correctness gates.
+        "reverse_leader_min": float(
+            as_float(os.environ.get("REVERSE_LEADER_MIN"), 0.995) or 0.995
+        ),
+        "reverse_allow_intraday": bool(
+            as_bool(os.environ.get("REVERSE_ALLOW_INTRADAY"), True)
+        ),
+        "reverse_ignore_regime": bool(
+            as_bool(os.environ.get("REVERSE_IGNORE_REGIME"), True)
+        ),
+        "reverse_ignore_extreme_delay": bool(
+            as_bool(os.environ.get("REVERSE_IGNORE_EXTREME_DELAY"), True)
+        ),
         "max_order_usdc": float(as_float(os.environ.get("MAX_ORDER_USDC"), 5.0) or 5.0),
         "min_net_edge": float(as_float(os.environ.get("MIN_NET_EDGE"), 0.0075) or 0.0075),
         "max_ask": float(as_float(os.environ.get("MAX_ASK"), 0.995) or 0.995),
@@ -179,6 +193,10 @@ def public_trading_status() -> dict[str, Any]:
         "reverse_retry_window_s": cfg["reverse_retry_window_s"],
         "reverse_retry_interval_s": cfg["reverse_retry_interval_s"],
         "reverse_bankroll_usdc": cfg["reverse_bankroll_usdc"],
+        "reverse_leader_min": cfg["reverse_leader_min"],
+        "reverse_allow_intraday": cfg["reverse_allow_intraday"],
+        "reverse_ignore_regime": cfg["reverse_ignore_regime"],
+        "reverse_ignore_extreme_delay": cfg["reverse_ignore_extreme_delay"],
         "has_private_key": cfg["has_private_key"],
         "has_api_creds": cfg["has_api_creds"],
         "has_funder": bool(cfg["funder"]),

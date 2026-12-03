@@ -200,6 +200,14 @@ class WeatherScannerConfig:
     reverse_min_price: float = 0.001
     reverse_max_price: float = 0.05
     reverse_min_depth_usdc: float = 0.20
+    # Reverse entry deliberately drops the correctness gates the forward
+    # strategy accumulated: enter on the first scan the leader clears
+    # REVERSE_LEADER_MIN, even while the day is still open, and ignore both
+    # the weather-regime block and the post-extreme wait.
+    reverse_leader_min: float = 0.995
+    reverse_allow_intraday: bool = True
+    reverse_ignore_regime: bool = True
+    reverse_ignore_extreme_delay: bool = True
     require_manual_approval: bool = True
     require_explicit_fee: bool = True
     require_market_constraints: bool = True
@@ -257,6 +265,16 @@ class WeatherScanner:
         # bucket's Yes. Selling is never part of the reverse book.
         reverse = bool(self.config.reverse_only) and order_side_upper == "BUY"
         if self.config.reverse_only and order_side_upper == "SELL":
+            return
+        if (
+            reverse
+            and not self.config.reverse_allow_intraday
+            and str(source_status or "") == "intraday"
+        ):
+            base.update(
+                {"status": "no_trade", "reason": "reverse_intraday_disabled"}
+            )
+            rows.append(base)
             return
         trade_token = forward_token
         trade_reason = str(reason or "")
@@ -421,11 +439,16 @@ class WeatherScanner:
             )
         if len(legs) < int(self.config.sweep_tail_min_legs):
             return None
+        leader_min = (
+            float(self.config.reverse_leader_min)
+            if self.config.reverse_only
+            else float(self.config.sweep_tail_leader_min)
+        )
         leader_indices = [
             index
             for index, leg in enumerate(legs)
             if leg["yes_probability"]
-            >= float(self.config.sweep_tail_leader_min) - 1e-12
+            >= leader_min - 1e-12
         ]
         if len(leader_indices) != 1:
             return None
@@ -450,7 +473,7 @@ class WeatherScanner:
                 legs[index]["yes_probability"] for index in loser_indices
             ),
             "leg_count": len(legs),
-            "leader_min": float(self.config.sweep_tail_leader_min),
+            "leader_min": leader_min,
             "loser_max": float(self.config.sweep_tail_loser_max),
             "legs": legs,
         }
@@ -1362,7 +1385,11 @@ class WeatherScanner:
                 base["diurnal"] = snapshot
             sweep_tail = sweep_tail_by_group.get(_norm_event_id(rule.event_group_id))
             if sweep_tail is not None:
-                if is_regime_change_snapshot(snapshot):
+                reverse_entry = bool(self.config.reverse_only)
+                if (
+                    is_regime_change_snapshot(snapshot)
+                    and not (reverse_entry and self.config.reverse_ignore_regime)
+                ):
                     base.update({
                         "status": "no_trade",
                         "reason": "sweep_tail_regime_change",
@@ -1383,7 +1410,13 @@ class WeatherScanner:
                         ) + timedelta(minutes=float(self.config.sweep_tail_extreme_delay_min))
                     except (TypeError, ValueError):
                         extreme_deadline = None
-                    if extreme_deadline is not None and current.astimezone(extreme_deadline.tzinfo) < extreme_deadline:
+                    if (
+                        extreme_deadline is not None
+                        and current.astimezone(extreme_deadline.tzinfo) < extreme_deadline
+                        and not (
+                            reverse_entry and self.config.reverse_ignore_extreme_delay
+                        )
+                    ):
                         base.update({
                             "status": "no_trade",
                             "reason": "sweep_tail_before_extreme_delay",

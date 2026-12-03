@@ -349,6 +349,79 @@ class ReverseServiceTests(unittest.TestCase):
         self.assertAlmostEqual(float(reloaded._reverse_state["week_spend"]), 12.5, places=6)
 
 
+class ReverseGateRemovalTests(unittest.TestCase):
+    def test_reverse_uses_0995_leader_threshold_forward_uses_099(self) -> None:
+        rules = load_rules(FIXTURES / "rules.json")
+        payload = _market_payloads(leader_yes=0.993, loser_yes=0.001)
+        normalized = [normalize_market(row) for row in payload]
+        market_map = {m.market_id: m for m in normalized}
+        forward = WeatherScanner(config=WeatherScannerConfig(sweep_tail_enabled=True))
+        self.assertIsNotNone(forward._sweep_tail_group(rules, market_map, normalized))
+        reverse = _scanner(reverse_leader_min=0.995)
+        # 0.993 clears the forward 0.99 gate but not the reverse 0.995 gate.
+        self.assertIsNone(reverse._sweep_tail_group(rules, market_map, normalized))
+        payload = _market_payloads(leader_yes=0.996, loser_yes=0.001)
+        normalized = [normalize_market(row) for row in payload]
+        market_map = {m.market_id: m for m in normalized}
+        group = reverse._sweep_tail_group(rules, market_map, normalized)
+        self.assertIsNotNone(group)
+        self.assertAlmostEqual(group["leader_min"], 0.995)
+
+    def test_reverse_skips_regime_and_extreme_delay_blocks(self) -> None:
+        future = "2026-09-06 18:00"
+        snapshot = {
+            "block_reason": "regime_change",
+            "phase": "regime_change",
+            "continuity": {"status": "regime_change"},
+            "max_window_end_local": future,
+            "min_window_end_local": future,
+        }
+        rules = load_rules(FIXTURES / "rules.json")
+        markets = [normalize_market(row) for row in _market_payloads()]
+        books = _books(ask=0.005, size=500.0)
+        with patch(
+            "weather_runtime.scanner.WeatherScanner._diurnal_snapshot",
+            return_value=snapshot,
+        ):
+            forward = WeatherScanner(config=WeatherScannerConfig(sweep_tail_enabled=True))
+            fwd = forward.scan(markets, rules, books=books, now=SCAN_NOW, fetch_books=False)
+            self.assertTrue(
+                any(r.get("reason") == "sweep_tail_regime_change" for r in fwd["rows"])
+            )
+            rev_scanner = _scanner()
+            rev = rev_scanner.scan(
+                markets, rules, books=books, now=SCAN_NOW, fetch_books=False
+            )
+        blocked = [
+            r for r in rev["rows"]
+            if r.get("reason") in {"sweep_tail_regime_change", "sweep_tail_before_extreme_delay"}
+        ]
+        self.assertEqual(blocked, [])
+        self.assertTrue(any(r.get("reverse") and r.get("status") == "opportunity"
+                            for r in rev["rows"]))
+
+    def test_gate_flags_default_to_off_for_reverse(self) -> None:
+        config = WeatherScannerConfig(reverse_only=True)
+        self.assertAlmostEqual(config.reverse_leader_min, 0.995)
+        self.assertTrue(config.reverse_allow_intraday)
+        self.assertTrue(config.reverse_ignore_regime)
+        self.assertTrue(config.reverse_ignore_extreme_delay)
+
+    def test_intraday_can_be_disabled_explicitly(self) -> None:
+        scanner = _scanner(reverse_allow_intraday=False)
+        market = normalize_market(_market_payloads()[0])
+        row: dict[str, Any] = {}
+        rows: list[dict[str, Any]] = []
+        scanner._queue_matched_trade(
+            row, rows, [], market,
+            bucket=type("B", (), {"to_dict": lambda self: {}, "outcome": "22 or below"})(),
+            trade_side="YES", is_target=True, source_status="intraday",
+            reason="sweep_tail_winner_yes", history=["X"],
+        )
+        self.assertEqual(rows[-1]["status"], "no_trade")
+        self.assertEqual(rows[-1]["reason"], "reverse_intraday_disabled")
+
+
 class ReverseConfigTests(unittest.TestCase):
     def test_defaults(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
