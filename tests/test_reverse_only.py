@@ -422,7 +422,123 @@ class ReverseGateRemovalTests(unittest.TestCase):
         self.assertEqual(rows[-1]["reason"], "reverse_intraday_disabled")
 
 
-class ReverseConfigTests(unittest.TestCase):
+class ForwardPaperTests(unittest.TestCase):
+    def test_forward_twin_is_evaluated_but_never_tradeable(self) -> None:
+        scanner = _scanner(forward_paper=True, forward_paper_reasons="sweep_tail")
+        # Forward book at 0.995 passes the sweep price gate.
+        rows = _scan(scanner, _books(ask=0.995, size=500.0))["rows"]
+        paper = [r for r in rows if r.get("paper_forward")]
+        self.assertEqual(len(paper), 11)
+        self.assertTrue(all(r["status"] == "paper_opportunity" for r in paper))
+        self.assertTrue(all(r["paper_forward"] for r in paper))
+        self.assertFalse(any(r["status"] == "opportunity" and r.get("paper_forward") for r in rows))
+
+    def test_paper_reasons_filter(self) -> None:
+        scanner = _scanner(forward_paper=True, forward_paper_reasons="intraday_impossible")
+        rows = _scan(scanner, _books(ask=0.995, size=500.0))["rows"]
+        self.assertEqual([r for r in rows if r.get("paper_forward")], [])
+
+    def test_forward_paper_ledger_records_opportunity(self) -> None:
+        service = RuntimeService(
+            root=FIXTURES, data_dir=Path(tempfile.mkdtemp()), fixture=None, sync=False,
+            scanner_config=WeatherScannerConfig(reverse_only=True, forward_paper=True),
+        )
+        result = {
+            "summary": {"scanned_at": "2026-12-03T08:00:00+00:00"},
+            "rows": [
+                {
+                    "paper_forward": True,
+                    "status": "paper_opportunity",
+                    "event_group_id": "ev-fp",
+                    "market_id": "m-fp",
+                    "target_outcome": "12C",
+                    "trade_side": "NO",
+                    "book_token_id": "fp-token",
+                    "reason": "source_final_loser_no",
+                    "source_status": "final",
+                    "economics": {"best_ask": 0.99, "execution_price": 0.99,
+                                  "execution_shares": 10.0, "notional_usdc": 9.9,
+                                  "net_edge": 0.007, "tick_size": 0.001},
+                    "observation": {"status": "final", "value": 12.0,
+                                    "evidence_hash": "ev-hash-fp"},
+                    "matched_outcome": "12C",
+                }
+            ],
+        }
+        service._persist_forward_paper(result)
+        records = [json.loads(l) for l in
+                   (service.data_dir / "forward_paper.jsonl").read_text().splitlines() if l.strip()]
+        kinds = {r["record_type"] for r in records}
+        self.assertEqual(kinds, {"opportunity", "resolution"})
+        opp = [r for r in records if r["record_type"] == "opportunity"][0]
+        self.assertEqual(opp["token_id"], "fp-token")
+        self.assertEqual(opp["reason"], "source_final_loser_no")
+
+
+class ReverseSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp()
+        self.data_dir = Path(self.tmp) / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.service = RuntimeService(
+            root=FIXTURES, data_dir=self.data_dir, fixture=None, sync=False,
+            scanner_config=WeatherScannerConfig(reverse_only=True),
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _row(self, token: str, forward_reason: str, ask: float = 0.005) -> dict[str, Any]:
+        return {
+            "status": "opportunity",
+            "reverse": True,
+            "reason": "reverse_" + forward_reason,
+            "forward_reason": forward_reason,
+            "book_token_id": token,
+            "winning_token_id": token,
+            "event_group_id": "ev-" + token,
+            "target_outcome": "X",
+            "trade_side": "NO",
+            "order_side": "BUY",
+            "economics": {"execution_price": ask, "reverse": True},
+        }
+
+    def _run(self, rows, cfg_extra=None):
+        calls: list[str] = []
+        self.service.take_opportunity = lambda **kw: (
+            calls.append(kw["event_group_id"]) or {"ok": True}
+        )
+        cfg = {
+            "live_orders": True,
+            "reverse_orders": True,
+            "reverse_daily_order_cap": 8,
+            "reverse_weekly_spend_cap": 25,
+            "reverse_order_usdc": 1,
+            "reverse_leader_only": True,
+            "reverse_exclude_source_final": True,
+        }
+        cfg.update(cfg_extra or {})
+        with patch("weather_runtime.env.trading_config", return_value=cfg):
+            self.service._auto_take_opportunities({"rows": rows})
+        return calls
+
+    def test_only_sweep_leader_no_is_taken(self) -> None:
+        rows = [
+            self._row("a", "sweep_tail_winner_yes"),
+            self._row("b", "sweep_tail_loser_no"),
+            self._row("c", "intraday_impossible_no"),
+            self._row("d", "source_final_loser_no"),
+        ]
+        self.assertEqual(self._run(rows), ["ev-a"])
+
+    def test_source_final_can_be_allowed(self) -> None:
+        rows = [
+            self._row("a", "sweep_tail_winner_yes"),
+            self._row("d", "source_final_loser_no"),
+        ]
+        calls = self._run(rows, {"reverse_exclude_source_final": False,
+                                 "reverse_leader_only": False})
+        self.assertEqual(sorted(calls), ["ev-a", "ev-d"])
     def test_defaults(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
             for key in list(os.environ):

@@ -125,6 +125,8 @@ def scan_command(args: argparse.Namespace) -> int:
             reverse_allow_intraday=bool(trading["reverse_allow_intraday"]),
             reverse_ignore_regime=bool(trading["reverse_ignore_regime"]),
             reverse_ignore_extreme_delay=bool(trading["reverse_ignore_extreme_delay"]),
+            forward_paper=bool(trading["forward_paper"]),
+            forward_paper_reasons=str(trading["forward_paper_reasons"]),
         ),
         source_adapter=None,
         clob_client=None,
@@ -183,6 +185,8 @@ def take_command(args: argparse.Namespace) -> int:
             reverse_allow_intraday=bool(trading["reverse_allow_intraday"]),
             reverse_ignore_regime=bool(trading["reverse_ignore_regime"]),
             reverse_ignore_extreme_delay=bool(trading["reverse_ignore_extreme_delay"]),
+            forward_paper=bool(trading["forward_paper"]),
+            forward_paper_reasons=str(trading["forward_paper_reasons"]),
             target_shares=max(1.0, float(trading["max_order_usdc"]) * 1000.0),
         ),
     )

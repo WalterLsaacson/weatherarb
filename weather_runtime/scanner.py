@@ -52,6 +52,15 @@ def _is_reverse_reason(reason: Any) -> bool:
     return str(reason or "").startswith(REVERSE_REASON_PREFIX)
 
 
+def _forward_paper_match(reason: Any, prefixes: Any) -> bool:
+    spec = str(prefixes or "").strip()
+    if not spec:
+        return False
+    wanted = [item.strip() for item in spec.split(",") if item.strip()]
+    text = str(reason or "")
+    return any(text.startswith(prefix) for prefix in wanted)
+
+
 def _iso(value: Optional[datetime] = None) -> str:
     return (value or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
 
@@ -208,6 +217,11 @@ class WeatherScannerConfig:
     reverse_allow_intraday: bool = True
     reverse_ignore_regime: bool = True
     reverse_ignore_extreme_delay: bool = True
+    # Paper-only forward twin: evaluate the forward leg of the same signal so
+    # the ledger can compare forward failure against reverse profit. Never
+    # traded; service only consumes status == opportunity.
+    forward_paper: bool = False
+    forward_paper_reasons: str = ""
     require_manual_approval: bool = True
     require_explicit_fee: bool = True
     require_market_constraints: bool = True
@@ -279,6 +293,34 @@ class WeatherScanner:
         trade_token = forward_token
         trade_reason = str(reason or "")
         if reverse:
+            if self.config.forward_paper and _forward_paper_match(
+                reason, self.config.forward_paper_reasons
+            ):
+                # Twin row: evaluate the forward leg the old strategy would have
+                # bought, at the same instant, so the ledger can score forward
+                # and reverse on identical evidence. Never turned into an order.
+                paper = copy.deepcopy(base)
+                paper.update(
+                    {
+                        "status": "rule_matched",
+                        "matched_bucket": bucket.to_dict(),
+                        "matched_outcome": bucket.outcome,
+                        "rule_status": "matched" if is_target else "not_target",
+                        "source_status": source_status,
+                        "trade_side": forward_side,
+                        "order_side": "BUY",
+                        "winning_side": forward_side,
+                        "winning_token_id": forward_token,
+                        "book_token_id": forward_token,
+                        "match_reason": str(reason or ""),
+                        "reason": str(reason or ""),
+                        "paper_forward": True,
+                        "forward_reason": str(reason or ""),
+                        "lifecycle": {"state": "RULE_MATCHED", "history": list(history)},
+                    }
+                )
+                rows.append(paper)
+                token_ids.append(forward_token)
             trade_token = _no_token(market) if forward_side == "YES" else _yes_token(market)
             trade_side = "NO" if forward_side == "YES" else "YES"
             trade_reason = REVERSE_REASON_PREFIX + str(reason or "")
@@ -899,6 +941,22 @@ class WeatherScanner:
 
     def _mark_opportunity(self, row: dict[str, Any]) -> None:
         match_reason = str(row.get("reason") or "")
+        if row.get("paper_forward"):
+            # Paper twin reaches the same economics but must never be traded.
+            history = list((row.get("lifecycle") or {}).get("history") or [])
+            if not history:
+                history = ["DISCOVERED", "RULE_MATCHED"]
+            if history[-1] != "BOOK_READY":
+                history = history + ["BOOK_READY"]
+            row.update(
+                {
+                    "status": "paper_opportunity",
+                    "reason": match_reason,
+                    "dry_run": True,
+                    "lifecycle": {"state": "BOOK_READY", "history": history},
+                }
+            )
+            return
         opportunity_reason = (
             match_reason
             if match_reason in _OPPORTUNITY_REASONS
@@ -936,9 +994,32 @@ class WeatherScanner:
         market: WeatherMarket,
         book_age: float,
     ) -> None:
+        synthetic = False
         if book.book_missing or book.best_ask is None:
-            row.update({"status": "no_trade", "reason": "book_missing"})
-            return
+            if not row.get("paper_forward"):
+                row.update({"status": "no_trade", "reason": "book_missing"})
+                return
+            # Paper twin: the forward book is often one-sided at the moment the
+            # reverse is buyable (bids at 0.999, no asks). Fall back to the
+            # Gamma-implied price so the ledger still records whether the old
+            # strategy WOULD have bought, instead of staying empty.
+            side = str(row.get("trade_side") or "YES").upper()
+            prob = market.no_probability if side == "NO" else market.yes_probability
+            if prob is None or not (0.0 < float(prob) < 1.0):
+                row.update({"status": "no_trade", "reason": "paper_no_reference_price"})
+                return
+            price = float(prob)
+            synthetic = True
+            book = Book(
+                token_id=book.token_id,
+                best_ask=price,
+                best_bid=max(0.0, price - 0.001),
+                asks=[{"price": price, "size": 1e9}],
+                bids=[],
+                tick_size=book.tick_size or market.tick_size or 0.001,
+                min_order_size=book.min_order_size or market.min_order_size or 5.0,
+                fetched_at=book.fetched_at,
+            )
         best_ask = float(book.best_ask)
         if best_ask <= 0.0:
             row.update({"status": "no_trade", "reason": "invalid_ask"})
@@ -1023,6 +1104,7 @@ class WeatherScanner:
             "book_age_s": book_age,
             "trade_side": row.get("trade_side") or "YES",
             "order_side": "BUY",
+            "paper_synthetic": synthetic,
         }
         # Diurnal Yes is gated by DIURNAL_MIN_PRICE. The $1 edge shrinks as the
         # ask approaches 1, so a price inside the floor would otherwise miss it.

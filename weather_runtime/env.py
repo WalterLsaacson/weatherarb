@@ -134,6 +134,20 @@ def trading_config() -> dict[str, Any]:
         "reverse_ignore_extreme_delay": bool(
             as_bool(os.environ.get("REVERSE_IGNORE_EXTREME_DELAY"), True)
         ),
+        # Order selection: the only reverse ticket with positive EV is the
+        # sweep leader's No. Dust (<=0.001) and post-final legs are excluded.
+        "reverse_leader_only": bool(
+            as_bool(os.environ.get("REVERSE_LEADER_ONLY"), False)
+        ),
+        "reverse_exclude_source_final": bool(
+            as_bool(os.environ.get("REVERSE_EXCLUDE_SOURCE_FINAL"), True)
+        ),
+        # Paper-only forward twin for side-by-side scoring.
+        "forward_paper": bool(as_bool(os.environ.get("FORWARD_PAPER"), False)),
+        "forward_paper_reasons": str(
+            os.environ.get("FORWARD_PAPER_REASONS")
+            or "intraday_impossible,source_final,provisional,diurnal"
+        ),
         "max_order_usdc": float(as_float(os.environ.get("MAX_ORDER_USDC"), 5.0) or 5.0),
         "min_net_edge": float(as_float(os.environ.get("MIN_NET_EDGE"), 0.0075) or 0.0075),
         "max_ask": float(as_float(os.environ.get("MAX_ASK"), 0.995) or 0.995),
@@ -197,6 +211,10 @@ def public_trading_status() -> dict[str, Any]:
         "reverse_allow_intraday": cfg["reverse_allow_intraday"],
         "reverse_ignore_regime": cfg["reverse_ignore_regime"],
         "reverse_ignore_extreme_delay": cfg["reverse_ignore_extreme_delay"],
+        "reverse_leader_only": cfg["reverse_leader_only"],
+        "reverse_exclude_source_final": cfg["reverse_exclude_source_final"],
+        "forward_paper": cfg["forward_paper"],
+        "forward_paper_reasons": cfg["forward_paper_reasons"],
         "has_private_key": cfg["has_private_key"],
         "has_api_creds": cfg["has_api_creds"],
         "has_funder": bool(cfg["funder"]),
