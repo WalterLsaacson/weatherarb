@@ -735,14 +735,18 @@ class RuntimeService:
             self._reverse_state["week_wins"] = 0
 
     def _reverse_budget_available(self, cfg: dict[str, Any]) -> tuple[bool, str]:
-        """Return (allowed, reason) against the daily and weekly limits."""
+        """Return (allowed, reason) against the daily and weekly limits.
+
+        A cap of 0 (or less) means unlimited, which is how the paper run is
+        configured: it must observe every ticket, not a truncated sample.
+        """
 
         self._roll_reverse_counters()
-        daily_cap = int(cfg.get("reverse_daily_order_cap") or 8)
-        weekly_cap = float(cfg.get("reverse_weekly_spend_cap") or 25.0)
-        if int(self._reverse_state.get("day_orders") or 0) >= daily_cap:
+        daily_cap = int(cfg.get("reverse_daily_order_cap") or 0)
+        weekly_cap = float(cfg.get("reverse_weekly_spend_cap") or 0.0)
+        if daily_cap > 0 and int(self._reverse_state.get("day_orders") or 0) >= daily_cap:
             return False, "reverse_daily_cap"
-        if float(self._reverse_state.get("week_spend") or 0.0) + float(
+        if weekly_cap > 0 and float(self._reverse_state.get("week_spend") or 0.0) + float(
             cfg.get("reverse_order_usdc") or 1.0
         ) > weekly_cap + 1e-9:
             return False, "reverse_weekly_cap"

@@ -39,6 +39,15 @@ def _first_env(*names: str) -> str:
     return ""
 
 
+def _cap_value(raw: Any, default: float) -> float:
+    """Parse a cap and keep an explicit 0 as "unlimited" instead of the default."""
+
+    if raw is None or not str(raw).strip():
+        return float(default)
+    value = as_float(raw, default)
+    return float(default) if value is None else float(value)
+
+
 def trading_config() -> dict[str, Any]:
     live = as_bool(os.environ.get("LIVE_ORDERS"), False)
     limit_orders = as_bool(os.environ.get("LIMIT_ORDERS"), False)
@@ -106,10 +115,10 @@ def trading_config() -> dict[str, Any]:
             as_float(os.environ.get("REVERSE_MIN_DEPTH_USDC"), 0.20) or 0.20
         ),
         "reverse_daily_order_cap": int(
-            as_float(os.environ.get("REVERSE_DAILY_ORDER_CAP"), 8.0) or 8.0
+            _cap_value(os.environ.get("REVERSE_DAILY_ORDER_CAP"), 8.0)
         ),
         "reverse_weekly_spend_cap": float(
-            as_float(os.environ.get("REVERSE_WEEKLY_SPEND_CAP"), 25.0) or 25.0
+            _cap_value(os.environ.get("REVERSE_WEEKLY_SPEND_CAP"), 25.0)
         ),
         "reverse_retry_window_s": float(
             as_float(os.environ.get("REVERSE_RETRY_WINDOW_S"), 300.0) or 300.0

@@ -583,6 +583,31 @@ class ReverseSelectionTests(unittest.TestCase):
         self.assertAlmostEqual(cfg["reverse_retry_window_s"], 300.0)
         self.assertAlmostEqual(cfg["reverse_retry_interval_s"], 60.0)
 
+    def test_zero_cap_means_unlimited(self) -> None:
+        with patch.dict(os.environ, {"REVERSE_DAILY_ORDER_CAP": "0",
+                                     "REVERSE_WEEKLY_SPEND_CAP": "0"}):
+            cfg = trading_config()
+        self.assertEqual(cfg["reverse_daily_order_cap"], 0)
+        self.assertEqual(cfg["reverse_weekly_spend_cap"], 0.0)
+
+    def test_unlimited_cap_never_blocks(self) -> None:
+        service = RuntimeService(
+            root=FIXTURES,
+            data_dir=Path(tempfile.mkdtemp()),
+            fixture=None,
+            sync=False,
+            scanner_config=WeatherScannerConfig(reverse_only=True),
+        )
+        service._roll_reverse_counters()
+        service._reverse_state["day_orders"] = 9999
+        service._reverse_state["week_spend"] = 9999.0
+        allowed, reason = service._reverse_budget_available(
+            {"reverse_daily_order_cap": 0, "reverse_weekly_spend_cap": 0,
+             "reverse_order_usdc": 1}
+        )
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "")
+
     def test_env_overrides(self) -> None:
         with patch.dict(
             os.environ,
