@@ -2169,9 +2169,32 @@ class RuntimeService:
             if not reverse_live:
                 break
             forward_reason = str(row.get("forward_reason") or "")
-            # Only the sweep leader's No carries a positive-EV asymmetry.
-            # Every other reverse leg is the dust we measured at -100%.
-            if cfg.get("reverse_leader_only") and forward_reason != "sweep_tail_winner_yes":
+            strategy = str(cfg.get("reverse_strategy") or "").strip().lower()
+            if cfg.get("reverse_leader_only"):
+                strategy = "sweep_leader"
+            elif not strategy:
+                # Backwards compatible: without an explicit strategy the old
+                # "every reverse leg" behaviour applies.
+                strategy = "all"
+            if strategy == "sweep_leader":
+                # Only the sweep leader's No carries a positive-EV asymmetry.
+                if forward_reason != "sweep_tail_winner_yes":
+                    continue
+            elif strategy == "diurnal_max":
+                # Daily-max diurnal reversals: the only path measured with a
+                # double-digit forward miss rate. The tickets live at 2-15c, so
+                # the scanner cap is wider than the sweep book.
+                if not forward_reason.startswith("diurnal_max"):
+                    continue
+                cap = float(cfg.get("reverse_diurnal_max_price") or 0.20)
+                exec_price = as_float(
+                    (row.get("economics") or {}).get("execution_price")
+                )
+                if exec_price is not None and exec_price > cap + 1e-9:
+                    continue
+            elif strategy == "all":
+                pass
+            else:
                 continue
             if cfg.get("reverse_exclude_source_final") and forward_reason.startswith(
                 "source_final"

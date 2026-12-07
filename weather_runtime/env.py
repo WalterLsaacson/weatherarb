@@ -139,6 +139,16 @@ def trading_config() -> dict[str, Any]:
         "reverse_leader_only": bool(
             as_bool(os.environ.get("REVERSE_LEADER_ONLY"), False)
         ),
+        # Which forward path the reverse book targets.
+        #   sweep_leader  : sweep leader's No (measured -22% over 5 days)
+        #   diurnal_max   : daily-max diurnal reverse (measured +93% at 15c)
+        #   all           : every reverse leg (measured -2040 over 5 days)
+        "reverse_strategy": str(
+            os.environ.get("REVERSE_STRATEGY") or "sweep_leader"
+        ).strip().lower(),
+        "reverse_diurnal_max_price": float(
+            as_float(os.environ.get("REVERSE_DIURNAL_MAX_PRICE"), 0.20) or 0.20
+        ),
         "reverse_exclude_source_final": bool(
             as_bool(os.environ.get("REVERSE_EXCLUDE_SOURCE_FINAL"), True)
         ),
@@ -212,6 +222,8 @@ def public_trading_status() -> dict[str, Any]:
         "reverse_ignore_regime": cfg["reverse_ignore_regime"],
         "reverse_ignore_extreme_delay": cfg["reverse_ignore_extreme_delay"],
         "reverse_leader_only": cfg["reverse_leader_only"],
+        "reverse_strategy": cfg["reverse_strategy"],
+        "reverse_diurnal_max_price": cfg["reverse_diurnal_max_price"],
         "reverse_exclude_source_final": cfg["reverse_exclude_source_final"],
         "forward_paper": cfg["forward_paper"],
         "forward_paper_reasons": cfg["forward_paper_reasons"],

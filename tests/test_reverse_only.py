@@ -531,6 +531,33 @@ class ReverseSelectionTests(unittest.TestCase):
         ]
         self.assertEqual(self._run(rows), ["ev-a"])
 
+    def test_diurnal_max_strategy_takes_only_diurnal_max_within_cap(self) -> None:
+        rows = [
+            self._row("a", "diurnal_max_loser_no", ask=0.01),
+            self._row("b", "diurnal_max_winner_yes", ask=0.12),
+            self._row("c", "diurnal_max_loser_no", ask=0.25),   # above 0.20 cap
+            self._row("d", "diurnal_min_loser_no", ask=0.01),
+            self._row("e", "sweep_tail_winner_yes", ask=0.006),
+        ]
+        calls = self._run(rows, {
+            "reverse_leader_only": False,
+            "reverse_strategy": "diurnal_max",
+            "reverse_diurnal_max_price": 0.20,
+        })
+        self.assertEqual(sorted(calls), ["ev-a", "ev-b"])
+
+    def test_all_strategy_takes_every_reverse_leg(self) -> None:
+        rows = [
+            self._row("a", "diurnal_max_loser_no", ask=0.01),
+            self._row("b", "sweep_tail_winner_yes", ask=0.006),
+            self._row("c", "intraday_impossible_no", ask=0.001),
+        ]
+        calls = self._run(rows, {
+            "reverse_leader_only": False,
+            "reverse_strategy": "all",
+        })
+        self.assertEqual(sorted(calls), ["ev-a", "ev-b", "ev-c"])
+
     def test_source_final_can_be_allowed(self) -> None:
         rows = [
             self._row("a", "sweep_tail_winner_yes"),
