@@ -158,6 +158,9 @@ def trading_config() -> dict[str, Any]:
         "reverse_diurnal_max_price": float(
             as_float(os.environ.get("REVERSE_DIURNAL_MAX_PRICE"), 0.20) or 0.20
         ),
+        "reverse_diurnal_min_price": float(
+            as_float(os.environ.get("REVERSE_DIURNAL_MIN_PRICE"), 0.0075) or 0.0075
+        ),
         "reverse_exclude_source_final": bool(
             as_bool(os.environ.get("REVERSE_EXCLUDE_SOURCE_FINAL"), True)
         ),
@@ -233,6 +236,7 @@ def public_trading_status() -> dict[str, Any]:
         "reverse_leader_only": cfg["reverse_leader_only"],
         "reverse_strategy": cfg["reverse_strategy"],
         "reverse_diurnal_max_price": cfg["reverse_diurnal_max_price"],
+        "reverse_diurnal_min_price": cfg["reverse_diurnal_min_price"],
         "reverse_exclude_source_final": cfg["reverse_exclude_source_final"],
         "forward_paper": cfg["forward_paper"],
         "forward_paper_reasons": cfg["forward_paper_reasons"],

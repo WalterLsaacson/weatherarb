@@ -2186,15 +2186,20 @@ class RuntimeService:
                     continue
             elif strategy == "diurnal_max":
                 # Daily-max diurnal reversals: the only path measured with a
-                # double-digit forward miss rate. The tickets live at 2-15c, so
-                # the scanner cap is wider than the sweep book.
+                # double-digit forward miss rate. Require the forward leg to be
+                # genuinely buyable: its edge gate implies a reverse price of at
+                # least MIN_NET_EDGE, so sub-0.0075 tickets are dust the forward
+                # never buys (0 wins in 221 sampled tickets).
                 if not forward_reason.startswith("diurnal_max"):
                     continue
+                floor = float(cfg.get("reverse_diurnal_min_price") or 0.0075)
                 cap = float(cfg.get("reverse_diurnal_max_price") or 0.20)
                 exec_price = as_float(
                     (row.get("economics") or {}).get("execution_price")
                 )
-                if exec_price is not None and exec_price > cap + 1e-9:
+                if exec_price is not None and (
+                    exec_price < floor - 1e-9 or exec_price > cap + 1e-9
+                ):
                     continue
             elif strategy == "all":
                 pass

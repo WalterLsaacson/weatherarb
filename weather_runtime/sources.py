@@ -91,6 +91,7 @@ _DEFAULT_HTTP_CACHE_TTL_S = 300.0
 _HTTP_CACHE_MAX_ENTRIES = 256
 _HTTP_FAIL_MAX_ENTRIES = 256
 _PREVIOUS_SERIES_CACHE_MAX_ENTRIES = 256
+_PREVIOUS_SERIES_EMPTY_RETRY_S = 600.0
 # Synoptic closes connections when many stations are fetched at once.
 _DEFAULT_PREFETCH_WORKERS = 4
 _WU_POST_CLOSE_REFRESH_HOURS = 3.0
@@ -823,6 +824,10 @@ class WeatherSourceAdapter:
         self._watch_seen: set[tuple[str, str]] = set()
         self._watch_pending: list[dict[str, Any]] = []
         self._previous_series_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # Empty results are retried after this TTL instead of being cached
+        # forever: one transient source failure used to pin "no baseline" on a
+        # station until the process restarted, which silently disabled diurnal.
+        self._previous_series_empty_at: dict[tuple[str, str], float] = {}
 
     def _zone(self, rule: WeatherRule):
         return load_timezone(rule.timezone)
@@ -1225,8 +1230,9 @@ class WeatherSourceAdapter:
 
         Synoptic already returns about 72 hours, so this refilters the cached
         payload. Wunderground historical calls shift ``startDate``. A failed
-        fetch is not cached, so the next scan can retry. An empty series is
-        cached and treated as "no baseline" by the diurnal gate.
+        fetch is not cached, and an empty series is retried after
+        ``_PREVIOUS_SERIES_EMPTY_RETRY_S`` so a transient source miss cannot
+        pin "no baseline" until the next restart.
         """
 
         station = str(rule.source.get("station_id") or "").strip().upper()
@@ -1243,6 +1249,10 @@ class WeatherSourceAdapter:
             cached = self._previous_series_cache.get(cache_key)
         if cached is not None:
             return cached
+        with self._http_lock:
+            empty_at = self._previous_series_empty_at.get(cache_key)
+        if empty_at is not None and (time.monotonic() - empty_at) < _PREVIOUS_SERIES_EMPTY_RETRY_S:
+            return []
         source = dict(rule.source)
         params = source.get("params")
         if isinstance(params, dict) and params.get("startDate"):
@@ -1274,9 +1284,15 @@ class WeatherSourceAdapter:
             return []
         series = list(evidence.series or [])
         with self._http_lock:
-            self._previous_series_cache[cache_key] = series
-            while len(self._previous_series_cache) > _PREVIOUS_SERIES_CACHE_MAX_ENTRIES:
-                self._previous_series_cache.pop(next(iter(self._previous_series_cache)))
+            if series:
+                self._previous_series_cache[cache_key] = series
+                self._previous_series_empty_at.pop(cache_key, None)
+                while len(self._previous_series_cache) > _PREVIOUS_SERIES_CACHE_MAX_ENTRIES:
+                    self._previous_series_cache.pop(next(iter(self._previous_series_cache)))
+            else:
+                self._previous_series_empty_at[cache_key] = time.monotonic()
+                while len(self._previous_series_empty_at) > _PREVIOUS_SERIES_CACHE_MAX_ENTRIES:
+                    self._previous_series_empty_at.pop(next(iter(self._previous_series_empty_at)))
         return series
 
     def drain_synoptic_watch(self) -> list[dict[str, Any]]:

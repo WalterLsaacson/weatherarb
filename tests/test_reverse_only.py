@@ -20,6 +20,7 @@ from weather_runtime.scanner import (
     WeatherScannerConfig,
 )
 from weather_runtime.service import RuntimeService, _fak_filled
+from weather_runtime.sources import WeatherSourceAdapter
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -536,6 +537,7 @@ class ReverseSelectionTests(unittest.TestCase):
             self._row("a", "diurnal_max_loser_no", ask=0.01),
             self._row("b", "diurnal_max_winner_yes", ask=0.12),
             self._row("c", "diurnal_max_loser_no", ask=0.25),   # above 0.20 cap
+            self._row("f", "diurnal_max_loser_no", ask=0.005),  # below edge floor
             self._row("d", "diurnal_min_loser_no", ask=0.01),
             self._row("e", "sweep_tail_winner_yes", ask=0.006),
         ]
@@ -624,6 +626,43 @@ class ReverseSelectionTests(unittest.TestCase):
         self.assertTrue(cfg["reverse_orders"])
         self.assertAlmostEqual(cfg["reverse_max_price"], 0.03)
         self.assertEqual(cfg["reverse_daily_order_cap"], 6)
+
+
+class PreviousSeriesCacheTests(unittest.TestCase):
+    """A transient empty baseline must not stay pinned until restart."""
+
+    class _Fake(WeatherSourceAdapter):
+        def __init__(self, series):
+            super().__init__()
+            self._series = series
+            self.calls = 0
+
+        def _payload(self, rule, *, now=None):
+            self.calls += 1
+            return {}, "http://fake"
+
+        def _evaluate(self, *args, **kwargs):
+            return type("Evidence", (), {"series": self._series})()
+
+    def _rule(self):
+        return load_rules(FIXTURES / "rules.json")[0]
+
+    def test_empty_series_is_retried_after_ttl(self) -> None:
+        adapter = self._Fake([])
+        rule = self._rule()
+        adapter.previous_day_series(rule)
+        adapter.previous_day_series(rule)
+        self.assertEqual(adapter.calls, 1)  # suppressed inside the TTL
+        with patch("weather_runtime.sources._PREVIOUS_SERIES_EMPTY_RETRY_S", 0.0):
+            adapter.previous_day_series(rule)
+        self.assertEqual(adapter.calls, 2)  # retried once the TTL passed
+
+    def test_non_empty_series_is_cached(self) -> None:
+        adapter = self._Fake([{"timestamp": "2026-09-04T10:00:00+00:00", "temp": 20.0}])
+        rule = self._rule()
+        adapter.previous_day_series(rule)
+        adapter.previous_day_series(rule)
+        self.assertEqual(adapter.calls, 1)
 
 
 class FakFillTests(unittest.TestCase):

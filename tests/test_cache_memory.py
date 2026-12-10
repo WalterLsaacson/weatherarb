@@ -90,7 +90,10 @@ class CacheMemoryTests(TestCase):
             for step in range(3):
                 item = replace(rule, source={**rule.source, "station_id": str(step)})
                 adapter.previous_day_series(item)
-            self.assertEqual(len(adapter._previous_series_cache), 2)
+            # Empty results are negative-cached with a retry TTL instead of
+            # being pinned in the permanent cache.
+            self.assertEqual(len(adapter._previous_series_cache), 0)
+            self.assertEqual(len(adapter._previous_series_empty_at), 2)
             adapter.previous_day_series(item)
             self.assertEqual(fetch.call_count, 3)
 
