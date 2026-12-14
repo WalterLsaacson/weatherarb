@@ -134,7 +134,7 @@ class DiurnalTests(unittest.TestCase):
         self.assertEqual(storm_band, 2)
         self.assertEqual(storm_start, base_start)
 
-    def test_two_day_delta_blocks_both_metrics_and_latches(self) -> None:
+    def test_two_day_delta_is_allowed_by_default(self) -> None:
         zone = load_timezone("America/Los_Angeles")
         solar = solar_day("KSFO", date(2026, 9, 7), zone)
         noon = solar["solar_noon"]
@@ -159,7 +159,9 @@ class DiurnalTests(unittest.TestCase):
         )
         self.assertEqual(blocked["continuity"]["status"], "regime_change")
         self.assertGreater(blocked["continuity"]["delta"], 2.0)
-        self.assertFalse(blocked["trigger"])
+        # Regime changes no longer block the diurnal trigger: the forward miss
+        # rate rises there, which is exactly what the reverse book wants.
+        self.assertTrue(blocked["trigger"])
         self.assertTrue(blocked["sunrise_local"])
         cooled = build_diurnal(
             station_id="KSFO",
@@ -174,7 +176,7 @@ class DiurnalTests(unittest.TestCase):
             observation_status="intraday",
         )
         self.assertEqual(cooled["continuity"]["status"], "regime_change")
-        self.assertFalse(cooled["trigger"])
+        self.assertTrue(cooled["trigger"])
 
     def test_missing_yesterday_does_not_learn_a_window(self) -> None:
         zone = load_timezone("America/Los_Angeles")
@@ -854,15 +856,14 @@ class DiurnalScanTests(unittest.TestCase):
         self.assertEqual(locked["status"], "no_trade")
         self.assertEqual(locked["reason"], "insufficient_depth_within_slippage")
 
-    def test_scan_regime_change_keeps_locked_no(self) -> None:
+    def test_scan_regime_change_fires_diurnal(self) -> None:
         result = self._scan_ksfo_max(-4.0)
         by_outcome = self._helper._buy_rows_by_outcome(result["rows"])
-        self.assertEqual(by_outcome["22"]["reason"], "intraday_impossible_no")
-        self.assertNotEqual(by_outcome["26"].get("reason"), DIURNAL_MAX_REASON)
-        self.assertEqual(by_outcome["26"]["status"], "waiting")
+        self.assertEqual(by_outcome["22"]["reason"], "diurnal_max_loser_no")
+        self.assertEqual(by_outcome["26"]["reason"], DIURNAL_MAX_REASON)
+        self.assertGreaterEqual(result["summary"]["diurnal_opportunities"], 2)
         self.assertEqual(result["event_groups"][0]["diurnal"]["continuity"]["status"], "regime_change")
         self.assertTrue(result["event_groups"][0]["diurnal"]["sunrise_local"])
-        self.assertEqual(result["summary"]["diurnal_opportunities"], 0)
 
     def test_auto_take_skips_diurnal_without_touching_finality_tokens(self) -> None:
         service = RuntimeService(

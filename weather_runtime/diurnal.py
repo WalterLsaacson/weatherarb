@@ -721,8 +721,6 @@ def build_diurnal(
         block_reason = "forecast_min_not_reached"
     elif forecast_gate_active and metric == "daily_max" and not forecast_temperature_reached:
         block_reason = "forecast_max_not_reached"
-    elif continuity.get("status") == "regime_change":
-        block_reason = "regime_change"
     elif weather_class == "unknown":
         block_reason = "weather_class_unknown"
     elif len(points) < 3:
@@ -756,8 +754,6 @@ def build_diurnal(
         phase = "forecast_min_not_reached"
     elif forecast_gate_active and metric == "daily_max" and not forecast_temperature_reached:
         phase = "forecast_max_not_reached"
-    elif continuity.get("status") == "regime_change":
-        phase = "regime_change"
     elif metric in {"daily_min", "daily_max"} and not yesterday_temps:
         phase = "trend_unlearned"
     elif metric in {"daily_min", "daily_max"} and not weather_matches:
